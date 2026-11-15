@@ -214,16 +214,17 @@ pub fn decode_response(body: &[u8]) -> Result<Output, Error> {
             None => Some(StopReason::Length),
         },
         Some("failed") => {
-            return Err(Error::Provider {
-                status: None,
-                code: None,
-                message: v["error"]["message"]
+            return Err(Error::provider(
+                None,
+                None,
+                v["error"]["message"]
                     .as_str()
                     .unwrap_or("response failed")
                     .to_owned(),
-                retry: RetrySafety::Unsafe,
-                raw: Some(v.clone()),
-            });
+                RetrySafety::Unsafe,
+                Some(v.clone()),
+                None,
+            ));
         }
         Some("cancelled") => Some(StopReason::Other("cancelled".into())),
         Some(other) => Some(StopReason::Other(other.to_owned())),

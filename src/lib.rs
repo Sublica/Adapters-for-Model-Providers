@@ -14,6 +14,7 @@ pub mod effects;
 pub mod oauth;
 pub mod protocols;
 pub mod providers;
+pub mod refusal;
 pub mod sigv4;
 pub mod transport;
 pub mod wire;
@@ -23,6 +24,7 @@ pub use auth::*;
 pub use catalog::{AuthSpec, Catalog, Client, ProviderProfile, ServiceDef};
 pub use effects::*;
 pub use providers::*;
+pub use refusal::*;
 pub use transport::*;
 
 /// Compile the README quickstart as a doctest so the published example

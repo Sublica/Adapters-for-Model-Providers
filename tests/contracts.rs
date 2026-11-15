@@ -97,6 +97,8 @@ fn retry_safety_classification() {
         message: "internal".into(),
         retry: RetrySafety::Unsafe,
         raw: None,
+        failure_class: None,
+        retry_after_ms: None,
     };
     assert_eq!(e.retry_safety(), RetrySafety::Unsafe);
     // Local pre-send failures are safe to repeat.

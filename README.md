@@ -123,6 +123,41 @@ Streaming, media, jobs and realtime follow the same pattern — see
 `src/api.rs` for the canonical types and each adapter's documented
 coverage.
 
+## Refusals and retry delays
+
+A provider rejection is more than an error string. `Error::Provider`
+carries the A4AA-aligned `failure_class` (`quota_exhausted`,
+`rate_limited`, `model_overloaded` or `auth_expired`) and, when the
+response advertised one, a `retry_after_ms` delay:
+
+```rust,no_run
+# use a4mp::*;
+# async fn example(adapter: &dyn Adapter) -> Result<(), Error> {
+# let req = ChatRequest::default();
+# let ctrl = RequestControl::default();
+match adapter.chat(req, &ctrl).await {
+    Err(error) => {
+        if let Some(class) = error.failure_class() {
+            // Pick a recovery policy without matching vendor wording.
+            eprintln!("refused: {class}");
+        }
+        if let Some(delay_ms) = error.retry_after_ms() {
+            // Back off for the provider's advertised window.
+            eprintln!("retry in {delay_ms} ms");
+        }
+    }
+    Ok(_output) => { /* … */ }
+}
+# Ok(())
+# }
+```
+
+Parsing covers the standard `Retry-After` forms (delta seconds and
+HTTP-date), explicit millisecond headers, OpenAI/Anthropic rate-limit
+reset headers and Google's `RetryInfo.retryDelay` body detail. The
+`refusal` module exposes the same parsers directly for hosts that keep
+their own transport loop.
+
 ## Coverage status
 
 Provider profiles are declarative data with documented endpoints; binding

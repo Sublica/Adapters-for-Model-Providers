@@ -429,6 +429,16 @@ fn normalize_error_code(code: &str) -> String {
 }
 
 pub fn provider_error(status: Option<u16>, body: &Value) -> Error {
+    provider_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware provider error mapping: parses `Retry-After` and keeps
+/// the AWS exception type in the structured refusal classification.
+pub fn provider_error_with_headers(
+    status: Option<u16>,
+    headers: &http::HeaderMap,
+    body: &Value,
+) -> Error {
     let code = body["__type"]
         .as_str()
         .or_else(|| body["code"].as_str())
@@ -436,37 +446,45 @@ pub fn provider_error(status: Option<u16>, body: &Value) -> Error {
         .or_else(|| body["Output"]["__type"].as_str())
         .map(normalize_error_code)
         .filter(|c| !c.is_empty());
-    Error::Provider {
+    Error::provider(
         status,
         code,
-        message: body["message"]
+        body["message"]
             .as_str()
             .or_else(|| body["Message"].as_str())
             .unwrap_or("provider error")
             .to_owned(),
-        retry: match status {
+        match status {
             // Rejected before accepting work: 4xx responses never bill.
             Some(400..=499) => RetrySafety::Safe,
             _ => RetrySafety::Unsafe,
         },
-        raw: Some(body.clone()),
-    }
+        Some(body.clone()),
+        Some(headers),
+    )
 }
 
 /// Status-code error for non-2xx responses whose body may be JSON or text.
 pub fn http_error(status: u16, body: &[u8]) -> Error {
+    http_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware status-code error for non-2xx responses whose body may be
+/// JSON or text.
+pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u8]) -> Error {
     match serde_json::from_slice::<Value>(body) {
-        Ok(v) => provider_error(Some(status), &v),
-        Err(_) => Error::Provider {
-            status: Some(status),
-            code: None,
-            message: String::from_utf8_lossy(body).chars().take(512).collect(),
-            retry: match status {
+        Ok(v) => provider_error_with_headers(Some(status), headers, &v),
+        Err(_) => Error::provider(
+            Some(status),
+            None,
+            String::from_utf8_lossy(body).chars().take(512).collect(),
+            match status {
                 400..=499 => RetrySafety::Safe,
                 _ => RetrySafety::Unsafe,
             },
-            raw: None,
-        },
+            None,
+            Some(headers),
+        ),
     }
 }
 
@@ -924,13 +942,7 @@ fn exception_error(frame: &EventFrame) -> Error {
         .or_else(|| frame.header(":error-message"))
         .unwrap_or("provider stream exception")
         .to_owned();
-    Error::Provider {
-        status: None,
-        code,
-        message,
-        retry: RetrySafety::Unsafe,
-        raw: payload,
-    }
+    Error::provider(None, code, message, RetrySafety::Unsafe, payload, None)
 }
 
 /// An event-stream byte body decoded straight into canonical

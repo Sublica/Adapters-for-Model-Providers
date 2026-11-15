@@ -441,13 +441,14 @@ fn blocked_prompt(reason: &str, body: &Value) -> Error {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("prompt blocked ({reason})"));
-    Error::Provider {
-        status: None,
-        code: Some(reason.to_owned()),
+    Error::provider(
+        None,
+        Some(reason.to_owned()),
         message,
-        retry: RetrySafety::Unsafe,
-        raw: Some(body.clone()),
-    }
+        RetrySafety::Unsafe,
+        Some(body.clone()),
+        None,
+    )
 }
 
 /// Map a Gemini error envelope `{"error":{"code":int,"message","status"}}`
@@ -458,25 +459,36 @@ fn blocked_prompt(reason: &str, body: &Value) -> Error {
 /// provider error carried inside a 2xx body or stream frame must go
 /// through [`upstream_error`], which forces retries unsafe.
 pub fn provider_error(status: Option<u16>, body: &Value) -> Error {
+    provider_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware provider error mapping. Gemini reports `Retry-After`
+/// headers and a `google.rpc.RetryInfo.retryDelay` detail.
+pub fn provider_error_with_headers(
+    status: Option<u16>,
+    headers: &http::HeaderMap,
+    body: &Value,
+) -> Error {
     let err = body.get("error").filter(|e| !e.is_null()).unwrap_or(body);
     let status = status.or_else(|| err["code"].as_u64().map(|c| c as u16));
-    Error::Provider {
+    Error::provider(
         status,
-        code: err["status"]
+        err["status"]
             .as_str()
             .or_else(|| err["code"].as_str())
             .map(str::to_owned),
-        message: err["message"]
+        err["message"]
             .as_str()
             .unwrap_or("provider error")
             .to_owned(),
-        retry: match status {
+        match status {
             // Rejected before accepting work: 4xx never bills.
             Some(400..=499) => RetrySafety::Safe,
             _ => RetrySafety::Unsafe,
         },
-        raw: Some(body.clone()),
-    }
+        Some(body.clone()),
+        Some(headers),
+    )
 }
 
 /// A provider error decoded from a 2xx response body or stream frame.
@@ -502,18 +514,25 @@ pub fn upstream_error(body: &Value) -> Error {
 
 /// Status-code error for non-2xx responses whose body may be JSON or text.
 pub fn http_error(status: u16, body: &[u8]) -> Error {
+    http_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware status-code error for non-2xx responses whose body may be
+/// JSON or text.
+pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u8]) -> Error {
     match serde_json::from_slice::<Value>(body) {
-        Ok(v) => provider_error(Some(status), &v),
-        Err(_) => Error::Provider {
-            status: Some(status),
-            code: None,
-            message: String::from_utf8_lossy(body).chars().take(512).collect(),
-            retry: match status {
+        Ok(v) => provider_error_with_headers(Some(status), headers, &v),
+        Err(_) => Error::provider(
+            Some(status),
+            None,
+            String::from_utf8_lossy(body).chars().take(512).collect(),
+            match status {
                 400..=499 => RetrySafety::Safe,
                 _ => RetrySafety::Unsafe,
             },
-            raw: None,
-        },
+            None,
+            Some(headers),
+        ),
     }
 }
 

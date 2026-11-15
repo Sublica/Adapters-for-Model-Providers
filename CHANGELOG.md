@@ -3,6 +3,34 @@
 All notable changes to `a4mp` are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Provider rejections now carry the A4AA-aligned refusal vocabulary:
+  `FailureClass::{QuotaExhausted, RateLimited, ModelOverloaded,
+  AuthExpired}` with the wire spellings `quota_exhausted`,
+  `rate_limited`, `model_overloaded` and `auth_expired`. `Error` exposes
+  `failure_class()`, `retry_after_ms()` and `refusal()`.
+- `refusal` module: `classify_refusal` (the same text matcher as A4AA),
+  `retry_after_ms_from_headers` and `retry_after_ms_from_body`. Header
+  parsing covers `Retry-After` delta seconds and HTTP-dates,
+  `Retry-After-MS` / `x-ms-retry-after-ms`, OpenAI
+  `x-ratelimit-reset-requests` / `-tokens`, Anthropic
+  `anthropic-ratelimit-*-reset` timestamps, and generic
+  `x-ratelimit-reset`; body parsing covers Google RPC
+  `RetryInfo.retryDelay` and explicit `retry_after(_ms)` fields.
+- Every provider adapter now passes the real response headers into its
+  status-error path, so 429/529 responses retain the advertised retry
+  delay instead of dropping it with the response.
+
+### Changed
+
+- **Breaking:** `Error::Provider` gained `failure_class` and
+  `retry_after_ms` fields. Callers that construct the variant literally
+  must set them (`None` when synthesizing an error); pattern matches can
+  keep using `..`.
+
 ## [0.4.0] - 2026-11-07
 
 ### Changed

@@ -820,6 +820,8 @@ impl ClientProtocol for WholeShot {
                 message: "oneshot failed".into(),
                 retry: RetrySafety::Unsafe,
                 raw: None,
+                failure_class: None,
+                retry_after_ms: None,
             })
         }
     }

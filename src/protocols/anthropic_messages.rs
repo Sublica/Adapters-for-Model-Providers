@@ -404,40 +404,58 @@ fn decode_usage(u: &Value) -> Usage {
 /// `status` is the HTTP status when known (stream errors may lack one).
 /// Bodies arrive as `{"type":"error","error":{"type":…,"message":…}}`.
 pub fn provider_error(status: Option<u16>, body: &Value) -> Error {
+    provider_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware provider error mapping. Anthropic reports `Retry-After`
+/// on 429/529 and timestamp-based `anthropic-ratelimit-*-reset` headers.
+pub fn provider_error_with_headers(
+    status: Option<u16>,
+    headers: &http::HeaderMap,
+    body: &Value,
+) -> Error {
     let err = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
-    Error::Provider {
+    Error::provider(
         status,
-        code: err["type"]
+        err["type"]
             .as_str()
             .or_else(|| err["code"].as_str())
             .map(str::to_owned),
-        message: err["message"]
+        err["message"]
             .as_str()
             .unwrap_or("provider error")
             .to_owned(),
-        retry: match status {
+        match status {
             // Rejected before accepting work: 4xx and rate limits never bill.
             Some(400..=499) => RetrySafety::Safe,
             _ => RetrySafety::Unsafe,
         },
-        raw: Some(body.clone()),
-    }
+        Some(body.clone()),
+        Some(headers),
+    )
 }
 
 /// Status-code error for non-2xx responses whose body may be JSON or text.
 pub fn http_error(status: u16, body: &[u8]) -> Error {
+    http_error_with_headers(status, &http::HeaderMap::new(), body)
+}
+
+/// Header-aware status-code error for non-2xx responses whose body may be
+/// JSON or text.
+pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u8]) -> Error {
     match serde_json::from_slice::<Value>(body) {
-        Ok(v) => provider_error(Some(status), &v),
-        Err(_) => Error::Provider {
-            status: Some(status),
-            code: None,
-            message: String::from_utf8_lossy(body).chars().take(512).collect(),
-            retry: match status {
+        Ok(v) => provider_error_with_headers(Some(status), headers, &v),
+        Err(_) => Error::provider(
+            Some(status),
+            None,
+            String::from_utf8_lossy(body).chars().take(512).collect(),
+            match status {
                 400..=499 => RetrySafety::Safe,
                 _ => RetrySafety::Unsafe,
             },
-            raw: None,
-        },
+            None,
+            Some(headers),
+        ),
     }
 }
 

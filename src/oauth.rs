@@ -233,13 +233,14 @@ fn oauth_error(body: &Value) -> Option<Error> {
         // Non-terminal polling states.
         "authorization_pending" | "slow_down" => None,
         "access_denied" | "expired_token" => Some(Error::Credential(desc.to_owned())),
-        _ => Some(Error::Provider {
-            status: None,
-            code: Some(code.to_owned()),
-            message: desc.to_owned(),
-            retry: crate::api::RetrySafety::Safe,
-            raw: Some(body.clone()),
-        }),
+        _ => Some(Error::provider(
+            None,
+            Some(code.to_owned()),
+            desc.to_owned(),
+            crate::api::RetrySafety::Safe,
+            Some(body.clone()),
+            None,
+        )),
     }
 }
 

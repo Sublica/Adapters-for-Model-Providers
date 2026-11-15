@@ -8,6 +8,7 @@ use std::pin::Pin;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::refusal::{FailureClass, RefusalMetadata};
 use crate::transport::TransportError;
 
 /// A pull-based event or byte stream. Backpressure flows to the caller;
@@ -784,6 +785,13 @@ pub enum Error {
         retry: RetrySafety,
         /// Provider-native error payload preserved verbatim.
         raw: Option<serde_json::Value>,
+        /// Structured refusal class in the A4AA cross-vendor vocabulary
+        /// (`quota_exhausted`, `rate_limited`, `model_overloaded`,
+        /// `auth_expired`), when the response identifies one.
+        failure_class: Option<FailureClass>,
+        /// Delay the provider asked the caller to wait, in milliseconds
+        /// (HTTP `Retry-After` or a provider rate-limit reset header).
+        retry_after_ms: Option<u64>,
     },
 
     /// The provider profile does not implement this operation/capability.
@@ -816,6 +824,34 @@ pub enum Error {
 }
 
 impl Error {
+    /// Build a provider error, deriving the structured refusal metadata
+    /// from the status, code, message, body and response headers.
+    pub(crate) fn provider(
+        status: Option<u16>,
+        code: Option<String>,
+        message: String,
+        retry: RetrySafety,
+        raw: Option<serde_json::Value>,
+        headers: Option<&http::HeaderMap>,
+    ) -> Self {
+        let (failure_class, retry_after_ms) = crate::refusal::classify_provider_failure(
+            status,
+            code.as_deref(),
+            &message,
+            raw.as_ref(),
+            headers,
+        );
+        Error::Provider {
+            status,
+            code,
+            message,
+            retry,
+            raw,
+            failure_class,
+            retry_after_ms,
+        }
+    }
+
     /// Whether an automatic retry is safe for this failure.
     ///
     /// `Safe` means the provider did not accept or bill the work: connect
@@ -835,6 +871,43 @@ impl Error {
             }
             // Post-dispatch failures: upstream acceptance cannot be ruled out.
             Error::Cancelled | Error::UpstreamProtocol(_) => RetrySafety::Unsafe,
+        }
+    }
+
+    /// The structured refusal class a host maps to a recovery policy.
+    ///
+    /// Only provider rejections carry a class; local, transport and
+    /// conversion failures return `None`.
+    pub fn failure_class(&self) -> Option<FailureClass> {
+        match self {
+            Error::Provider { failure_class, .. } => *failure_class,
+            _ => None,
+        }
+    }
+
+    /// The delay the provider asked the caller to wait, in milliseconds.
+    ///
+    /// Extracted from `Retry-After` (delta seconds or HTTP-date),
+    /// provider rate-limit reset headers, or an error-body retry hint.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Error::Provider { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        }
+    }
+
+    /// Both refusal fields when the provider supplied either one.
+    pub fn refusal(&self) -> Option<RefusalMetadata> {
+        match self {
+            Error::Provider {
+                failure_class,
+                retry_after_ms,
+                ..
+            } if failure_class.is_some() || retry_after_ms.is_some() => Some(RefusalMetadata {
+                failure_class: *failure_class,
+                retry_after_ms: *retry_after_ms,
+            }),
+            _ => None,
         }
     }
 }

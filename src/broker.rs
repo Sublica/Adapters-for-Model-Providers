@@ -145,17 +145,19 @@ pub async fn copilot_session(
         return Err(if res.status == http::StatusCode::UNAUTHORIZED {
             Error::Credential(format!("github token rejected: {message}"))
         } else {
-            Error::Provider {
-                status: Some(res.status.as_u16()),
-                code: body
-                    .as_ref()
-                    .and_then(|b| b.get("error"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+            let code = body
+                .as_ref()
+                .and_then(|b| b.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Error::provider(
+                Some(res.status.as_u16()),
+                code,
                 message,
-                retry: RetrySafety::Safe,
-                raw: body,
-            }
+                RetrySafety::Safe,
+                body,
+                Some(&res.headers),
+            )
         });
     }
     let body: Value = serde_json::from_slice(&res.body).map_err(|e| {

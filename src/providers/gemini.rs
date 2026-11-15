@@ -153,7 +153,11 @@ impl GeminiAdapter {
     async fn send_json(&self, req: HttpRequest, ctrl: &RequestControl) -> Result<Vec<u8>, Error> {
         let res = self.transport.send(req, ctrl).await?;
         if !res.status.is_success() {
-            return Err(gemini_generate::http_error(res.status.as_u16(), &res.body));
+            return Err(gemini_generate::http_error_with_headers(
+                res.status.as_u16(),
+                &res.headers,
+                &res.body,
+            ));
         }
         Ok(res.body.to_vec())
     }
@@ -166,15 +170,23 @@ impl GeminiAdapter {
         let res = self.transport.send_stream(req, ctrl).await?;
         if !res.status.is_success() {
             // Drain the error body before building the error.
-            let mut body = Vec::new();
-            let mut stream = res.body;
-            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let crate::transport::StreamingResponse {
+                status,
+                headers,
+                mut body,
+            } = res;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
                 match chunk {
-                    Ok(b) => body.extend_from_slice(&b),
+                    Ok(b) => bytes.extend_from_slice(&b),
                     Err(e) => return Err(e),
                 }
             }
-            return Err(gemini_generate::http_error(res.status.as_u16(), &body));
+            return Err(gemini_generate::http_error_with_headers(
+                status.as_u16(),
+                &headers,
+                &bytes,
+            ));
         }
         Ok(res)
     }

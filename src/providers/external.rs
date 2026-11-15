@@ -479,17 +479,18 @@ impl ClientProtocol for JsonLinesProtocol {
         if exit_code == 0 {
             return Ok(());
         }
-        Err(Error::Provider {
-            status: None,
-            code: Some(format!("exit:{exit_code}")),
-            message: format!(
+        Err(Error::provider(
+            None,
+            Some(format!("exit:{exit_code}")),
+            format!(
                 "external client {:?} exited with status {exit_code}",
                 self.program
             ),
             // Acceptance is uncertain once a process ran partway.
-            retry: RetrySafety::Unsafe,
-            raw: None,
-        })
+            RetrySafety::Unsafe,
+            None,
+            None,
+        ))
     }
 }
 
@@ -748,13 +749,7 @@ fn event_error(src: &Value) -> Error {
         Some(-32700 | -32600 | -32601 | -32602) => RetrySafety::Safe,
         _ => RetrySafety::Unsafe,
     };
-    Error::Provider {
-        status: None,
-        code,
-        message,
-        retry,
-        raw: Some(src.clone()),
-    }
+    Error::provider(None, code, message, retry, Some(src.clone()), None)
 }
 
 /// Probe the common text-payload shapes: `text`/`delta` strings, a
@@ -1157,12 +1152,16 @@ impl ProcessSession {
                 message,
                 retry,
                 raw,
+                failure_class,
+                retry_after_ms,
             } => Error::Provider {
                 status,
                 code,
                 message: format!("{message}\nprocess output tail: {tail}"),
                 retry,
                 raw,
+                failure_class,
+                retry_after_ms,
             },
             other => other,
         }

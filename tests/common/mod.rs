@@ -22,7 +22,11 @@ pub struct RecordedRequest {
 /// One queued response (buffered or streaming).
 pub enum Response {
     Json(u16, serde_json::Value),
+    /// JSON body with response headers (for rate-limit/refusal tests).
+    JsonWithHeaders(u16, http::HeaderMap, serde_json::Value),
     Text(u16, &'static str),
+    /// Text body with response headers (for streaming status errors).
+    TextWithHeaders(u16, http::HeaderMap, &'static str),
     /// Raw SSE body emitted as one or more byte chunks.
     Sse(Vec<&'static str>),
     Fail(TransportError),
@@ -84,9 +88,19 @@ impl Transport for MockTransport {
                 headers: http::HeaderMap::new(),
                 body: serde_json::to_vec(&v).unwrap().into(),
             }),
+            Response::JsonWithHeaders(status, headers, v) => Ok(HttpResponse {
+                status: http::StatusCode::from_u16(status).unwrap(),
+                headers,
+                body: serde_json::to_vec(&v).unwrap().into(),
+            }),
             Response::Text(status, t) => Ok(HttpResponse {
                 status: http::StatusCode::from_u16(status).unwrap(),
                 headers: http::HeaderMap::new(),
+                body: t.as_bytes().to_vec().into(),
+            }),
+            Response::TextWithHeaders(status, headers, t) => Ok(HttpResponse {
+                status: http::StatusCode::from_u16(status).unwrap(),
+                headers,
                 body: t.as_bytes().to_vec().into(),
             }),
             Response::Sse(_) => Err(TransportError::Io("stream response for send".into())),
@@ -122,6 +136,16 @@ impl Transport for MockTransport {
                     body,
                 })
             }
+            Response::JsonWithHeaders(status, headers, v) => {
+                let body: DynStream<'static, bytes::Bytes> = Box::pin(futures_util::stream::iter(
+                    [Ok::<_, Error>(serde_json::to_vec(&v).unwrap().into())],
+                ));
+                Ok(StreamingResponse {
+                    status: http::StatusCode::from_u16(status).unwrap(),
+                    headers,
+                    body,
+                })
+            }
             Response::Text(status, t) => {
                 let body: DynStream<'static, bytes::Bytes> = Box::pin(futures_util::stream::iter(
                     [Ok::<_, Error>(bytes::Bytes::from_static(t.as_bytes()))],
@@ -129,6 +153,16 @@ impl Transport for MockTransport {
                 Ok(StreamingResponse {
                     status: http::StatusCode::from_u16(status).unwrap(),
                     headers: http::HeaderMap::new(),
+                    body,
+                })
+            }
+            Response::TextWithHeaders(status, headers, t) => {
+                let body: DynStream<'static, bytes::Bytes> = Box::pin(futures_util::stream::iter(
+                    [Ok::<_, Error>(bytes::Bytes::from_static(t.as_bytes()))],
+                ));
+                Ok(StreamingResponse {
+                    status: http::StatusCode::from_u16(status).unwrap(),
+                    headers,
                     body,
                 })
             }
