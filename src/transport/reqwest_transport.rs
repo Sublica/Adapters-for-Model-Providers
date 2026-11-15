@@ -59,7 +59,12 @@ impl Default for ReqwestTransport {
 }
 
 fn map_reqwest(e: reqwest::Error) -> TransportError {
-    if e.is_connect() {
+    // Caller URLs can carry a credential in their query. `without_url`
+    // drops the URL (and its Display rendering) before the error becomes
+    // a `TransportError` that a host may log.
+    let connect = e.is_connect();
+    let e = e.without_url();
+    if connect {
         TransportError::Connect(e.to_string())
     } else {
         TransportError::Io(e.to_string())

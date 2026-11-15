@@ -1000,6 +1000,52 @@ impl StreamEncoder for ResponsesStreamEncoder {
                 }
             }
             StreamEvent::Finished { stop } => out.extend(self.terminal(stop.as_ref())),
+            StreamEvent::Interrupted {
+                cause,
+                incomplete_tool_calls,
+            } => {
+                if self.finished {
+                    return out;
+                }
+                // A truncated response must not be announced as
+                // `response.completed`; emit a failed envelope instead.
+                self.finished = true;
+                let mut message = format!("upstream stream interrupted: {cause:?}");
+                if *incomplete_tool_calls {
+                    message.push_str("; tool-call arguments are incomplete");
+                }
+                out.push(self.frame(
+                    "error",
+                    json!({
+                        "type": "error",
+                        "code": "stream_interrupted",
+                        "message": message,
+                        "param": Value::Null,
+                    }),
+                ));
+                let id = self.response_id.clone();
+                let created_at = self.created_at;
+                let model = self.model.clone();
+                out.push(self.frame(
+                    "response.failed",
+                    json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": id,
+                            "object": "response",
+                            "created_at": created_at,
+                            "status": "failed",
+                            "model": model,
+                            "output": [],
+                            "error": {
+                                "code": "stream_interrupted",
+                                "message": message,
+                            },
+                            "incomplete_details": Value::Null,
+                        }
+                    }),
+                ));
+            }
         }
         out
     }

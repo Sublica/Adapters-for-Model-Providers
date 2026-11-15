@@ -773,6 +773,30 @@ impl StreamEncoder for AnthropicStreamEncoder {
                 // that reports usage after `Finished` can still emit its
                 // `message_delta` before the terminator.
             }
+            StreamEvent::Interrupted {
+                cause,
+                incomplete_tool_calls,
+            } => {
+                if self.finished {
+                    return out;
+                }
+                // Do not close open blocks or emit `message_stop`: either
+                // would present a truncated message as complete. The
+                // error frame is the terminal signal.
+                self.finished = true;
+                self.stop_sent = true;
+                let mut message = format!("upstream stream interrupted: {cause:?}");
+                if *incomplete_tool_calls {
+                    message.push_str("; tool-call arguments are incomplete");
+                }
+                out.push(self.frame(
+                    "error",
+                    json!({
+                        "type": "error",
+                        "error": { "type": "api_error", "message": message },
+                    }),
+                ));
+            }
         }
         out
     }

@@ -509,11 +509,59 @@ pub struct ChatStreamDecoder {
     text_part: Option<u32>,
     reasoning_part: Option<u32>,
     tool_parts: HashMap<u64, u32>,
+    /// Stop reason seen in `finish_reason`, held until the usage chunk or
+    /// the stream terminator so `Finished` stays the terminal event.
+    pending_stop: Option<StopReason>,
+    /// The provider sent its own terminal marker (`finish_reason` or
+    /// `[DONE]`). Without one, an end of body is an interrupted stream.
+    terminated: bool,
+    /// A `Finished` event was already emitted; the terminator must not
+    /// duplicate it.
+    finished_emitted: bool,
 }
 
 impl ChatStreamDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Close every open part. Consumers finalize per-part state on
+    /// `PartFinished`, so a terminal `Finished` must not leak them.
+    fn close_parts(&mut self, out: &mut Vec<StreamEvent>) {
+        let mut open: Vec<u32> = self
+            .reasoning_part
+            .take()
+            .into_iter()
+            .chain(self.text_part.take())
+            .chain(self.tool_parts.drain().map(|(_, i)| i))
+            .collect();
+        open.sort_unstable();
+        for index in open {
+            out.push(StreamEvent::PartFinished { index });
+        }
+    }
+
+    /// Close only text/reasoning on an abrupt end of body: their delivered
+    /// text is final, but a tool call still streaming arguments must stay
+    /// open so the interruption can report it as incomplete.
+    fn close_text_and_reasoning(&mut self, out: &mut Vec<StreamEvent>) {
+        let mut open: Vec<u32> = self
+            .reasoning_part
+            .take()
+            .into_iter()
+            .chain(self.text_part.take())
+            .collect();
+        open.sort_unstable();
+        for index in open {
+            out.push(StreamEvent::PartFinished { index });
+        }
+    }
+
+    fn emit_finished(&mut self, out: &mut Vec<StreamEvent>) {
+        out.push(StreamEvent::Finished {
+            stop: self.pending_stop.take(),
+        });
+        self.finished_emitted = true;
     }
 
     fn open(&mut self, kind: Slot) -> (u32, StreamEvent) {
@@ -541,8 +589,16 @@ enum Slot {
 impl crate::transport::SseEventDecoder for ChatStreamDecoder {
     fn decode(&mut self, event: &SseEvent) -> Result<Vec<StreamEvent>, Error> {
         let data = event.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() {
             return Ok(Vec::new());
+        }
+        if data == "[DONE]" {
+            self.terminated = true;
+            let mut out = self.finish();
+            if !self.finished_emitted {
+                self.emit_finished(&mut out);
+            }
+            return Ok(out);
         }
         let v: Value = serde_json::from_str(data)
             .map_err(|e| Error::UpstreamProtocol(format!("stream chunk: {e}")))?;
@@ -622,28 +678,39 @@ impl crate::transport::SseEventDecoder for ChatStreamDecoder {
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
-                // Close every open part first: consumers finalize per-part
-                // state on PartFinished, so a bare Finished must not leak
-                // them.
-                let mut open: Vec<u32> = self
-                    .reasoning_part
-                    .take()
-                    .into_iter()
-                    .chain(self.text_part.take())
-                    .chain(self.tool_parts.drain().map(|(_, i)| i))
-                    .collect();
-                open.sort_unstable();
-                for index in open {
-                    out.push(StreamEvent::PartFinished { index });
-                }
-                out.push(StreamEvent::Finished {
-                    stop: Some(stop_reason(reason)),
-                });
+                self.terminated = true;
+                self.close_parts(&mut out);
+                // Hold the stop reason: OpenAI emits usage in the same
+                // chunk or in a later empty-choices chunk. Emitting
+                // `Finished` here would make `Usage` follow the terminal
+                // event (and disappear for consumers that stop there).
+                self.pending_stop = Some(stop_reason(reason));
             }
         }
-        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        // Usage before the terminal event, matching Ollama, Anthropic,
+        // Gemini and Responses. The usage-only chunk has no `choices`.
+        let usage = v.get("usage").filter(|u| !u.is_null());
+        if let Some(u) = usage {
             out.push(StreamEvent::Usage(decode_usage(u)));
         }
+        if usage.is_some() && self.pending_stop.is_some() {
+            self.emit_finished(&mut out);
+        }
         Ok(out)
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        if self.terminated {
+            self.close_parts(&mut out);
+        } else {
+            self.close_text_and_reasoning(&mut out);
+        }
+        // A provider terminal marker without a trailing usage chunk still
+        // had a stop reason; flush it so the stream ends `Finished`.
+        if self.pending_stop.is_some() {
+            self.emit_finished(&mut out);
+        }
+        out
     }
 }

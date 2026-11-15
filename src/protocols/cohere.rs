@@ -678,6 +678,9 @@ pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u
 pub struct ChatStreamDecoder {
     parts: HashMap<u64, u32>,
     next_part: u32,
+    /// A terminal event was already emitted; `message-end` must not
+    /// duplicate it.
+    finished: bool,
 }
 
 impl ChatStreamDecoder {
@@ -823,9 +826,15 @@ impl crate::transport::SseEventDecoder for ChatStreamDecoder {
                     out.push(StreamEvent::Usage(decode_usage(u)));
                 }
                 if let Some(reason) = v["delta"]["finish_reason"].as_str() {
+                    self.finished = true;
                     out.push(StreamEvent::Finished {
                         stop: Some(stop_reason(reason)),
                     });
+                } else if !self.finished {
+                    // `message-end` is the provider's terminal frame even
+                    // when it omits a finish reason.
+                    self.finished = true;
+                    out.push(StreamEvent::Finished { stop: None });
                 }
             }
             // Citations, debug frames and unknown events stay verbatim.

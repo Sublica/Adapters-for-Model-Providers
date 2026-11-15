@@ -747,6 +747,30 @@ impl StreamEncoder for OpenAiStreamEncoder {
                     }),
                 ));
             }
+            StreamEvent::Interrupted {
+                cause,
+                incomplete_tool_calls,
+            } => {
+                // An interrupted canonical stream is not a successful
+                // completion: forward an error frame instead of a
+                // `finish_reason` + `[DONE]` pair that would read as a
+                // finished answer.
+                let mut message = format!("upstream stream interrupted: {cause:?}");
+                if *incomplete_tool_calls {
+                    message.push_str("; tool-call arguments are incomplete");
+                }
+                out.push(sse(
+                    None,
+                    json!({
+                        "error": {
+                            "message": message,
+                            "type": "upstream_protocol_error",
+                            "code": "stream_interrupted",
+                        }
+                    }),
+                ));
+                self.done_sent = true;
+            }
         }
         out
     }

@@ -8,6 +8,8 @@ use std::time::Duration;
 use a4mp::transport::{HttpRequest, ReqwestTransport, Transport, TransportError};
 use a4mp::{RequestControl, RetrySafety};
 
+mod common;
+
 #[tokio::test]
 async fn cancellation_after_dispatch_is_unsafe_to_retry() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -45,4 +47,29 @@ async fn cancellation_after_dispatch_is_unsafe_to_retry() {
         .expect_err("a cancelled request must return an error");
     assert!(matches!(err, TransportError::Cancelled), "{err:?}");
     assert_eq!(err.retry_safety(), RetrySafety::Unsafe);
+}
+
+#[tokio::test]
+async fn connect_error_does_not_echo_a_url_query_credential() {
+    // Reserve a free port, then drop the listener so the connect is
+    // refused deterministically without a real network dependency.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let credential = common::fixture_token("query");
+    let url = url::Url::parse(&format!("http://{addr}/v1/chat?api_key={credential}")).unwrap();
+    let transport =
+        ReqwestTransport::with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let err = transport
+        .send(HttpRequest::get(url), &RequestControl::default())
+        .await
+        .expect_err("a refused connect must surface as an error");
+
+    let rendered = format!("{err} {err:?}");
+    assert!(
+        !rendered.contains(&credential),
+        "transport error echoed the URL query: {rendered}"
+    );
+    assert!(!rendered.contains("api_key"), "{rendered}");
 }

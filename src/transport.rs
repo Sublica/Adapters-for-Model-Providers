@@ -3,6 +3,9 @@
 //! owns pools, DNS, TLS policy and proxies. Body streams are pull-based,
 //! so backpressure is structural, not a separate buffer.
 
+mod normalize;
+pub use normalize::*;
+
 mod sse;
 pub use sse::*;
 

@@ -351,6 +351,31 @@ fn process_spec_debug_hides_local_paths() {
     assert!(!debug.contains("tools"), "{debug}");
     assert!(debug.contains("cwd: None"), "{debug}");
 }
+
+struct BareEffectHost;
+
+#[async_trait::async_trait]
+impl EffectHost for BareEffectHost {}
+
+#[tokio::test]
+async fn default_present_url_error_does_not_echo_oauth_query_values() {
+    let state = fixture_token("oauth-state");
+    let verifier = fixture_token("pkce-verifier");
+    let url = url::Url::parse(&format!(
+        "https://auth.example.test/authorize?state={state}&code_challenge={verifier}"
+    ))
+    .unwrap();
+
+    let err = BareEffectHost
+        .present_url(&url, &RequestControl::default())
+        .await
+        .expect_err("the default host cannot present a URL");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    let rendered = format!("{err} {err:?}");
+    assert!(!rendered.contains(&state), "{rendered}");
+    assert!(!rendered.contains(&verifier), "{rendered}");
+}
+
 #[test]
 fn error_debug_redacts_provider_message_and_raw_body() {
     let echoed = fixture_token("echoed-credential");

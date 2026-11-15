@@ -12,6 +12,16 @@ All notable changes to `a4mp` are recorded here. Versions follow
   AuthExpired}` with the wire spellings `quota_exhausted`,
   `rate_limited`, `model_overloaded` and `auth_expired`. `Error` exposes
   `failure_class()`, `retry_after_ms()` and `refusal()`.
+- `Error::retry_metadata()` and `refusal::RetryMetadata` expose one
+  gateway-facing retry/failover decision: the A4AA `failureClass` /
+  `retryAfterMs` pair, a `retryable` flag for the transient classes
+  (`rate_limited`, `model_overloaded`), the `retrySafety` billing
+  boundary, and an effective `backoffMs` (the advertised delay or a
+  class default). 429 maps to `rate_limited`; 503 and 529 both map to
+  `model_overloaded` with identical retry fields. `RetryMetadata::should_retry()`
+  requires transient plus replay-safe, while `failover_eligible()` reports
+  the transient half alone. The shape serializes camelCase with
+  `safe`/`unsafe` enum values.
 - `refusal` module: `classify_refusal` (the same text matcher as A4AA),
   `retry_after_ms_from_headers` and `retry_after_ms_from_body`. Header
   parsing covers `Retry-After` delta seconds and HTTP-dates,
@@ -35,6 +45,25 @@ All notable changes to `a4mp` are recorded here. Versions follow
   prompt-cache breakpoints and accounting (`cached_tokens`,
   `cache_read_input_tokens`, `prompt_cache_hit_tokens`,
   `cachedContentTokenCount`) and provider-native usage extensions.
+- `capabilities::CapabilityMatrix` and `Adapter::capabilities()` expose each
+  protocol's native capability surface: typed and extension-carried
+  parameters, input/output modalities, thinking and prompt-cache behavior,
+  and the tool-call wire shape. `LATENCY_LABEL` / `COST_LABEL` and arbitrary
+  extension slots are open provider/host vocabulary, and the matrix
+  serializes for gateway consumption. Nothing is trimmed to a cross-vendor
+  intersection.
+- `ModelInfo` is the extensible model-metadata contract: `id`/`ownedBy` are
+  canonical, every provider-native field rides `extensions`, and
+  serialization flattens unknown keys so they survive a gateway round trip.
+  `ModelInfo::extension`/`set_extension` query the slots directly.
+- Canonical chat streams now end with exactly one terminal event:
+  `StreamEvent::Finished` when the provider terminator arrived, or
+  `StreamEvent::Interrupted { cause, incomplete_tool_calls }` when the body
+  ended first. `InterruptCause` normalizes SSE, NDJSON and event-stream
+  endings; `Error::interrupt_cause()` gives the same vocabulary to an `Err`
+  item. A tool call still streaming arguments is reported as incomplete,
+  and the wire bridge forwards an interrupted stream as a dialect error
+  frame rather than a completed answer.
 
 ### Changed
 
@@ -48,6 +77,30 @@ All notable changes to `a4mp` are recorded here. Versions follow
 - Anthropic Messages request decoding now reports `cache_control` and
   other per-block hints on top-level `system` text blocks as
   dialect-bound losses instead of dropping them without a report.
+- OpenAI Chat Completions streaming now emits `Usage` before the terminal
+  `Finished` event even when the provider sends usage in a later
+  empty-choices chunk, and flushes one terminal event when a local server
+  closes without `finish_reason`/`[DONE]`. This matches the Ollama,
+  Anthropic, Gemini and Responses decoders.
+- `SseDecoder::feed` drains complete frames before applying the 8 MiB
+  frame cap, so one large transport chunk of many small frames decodes
+  normally. A residual oversized frame is now `Error::UpstreamProtocol`
+  (retry-unsafe) rather than a retry-safe local protocol error.
+- `Error`'s manual `Debug` projection redacts the provider `code`,
+  `message` and raw response body; the code is copied verbatim from the
+  upstream `error.type`/`error.code` field, so it is not trusted to be a
+  bounded enum. Callers that need them match on `Error::Provider` or use
+  `Display`.
+- The default `EffectHost::present_url` error no longer interpolates the
+  authorization URL, so `state`, PKCE values and device user codes cannot
+  reach displayed or logged errors.
+- `ReqwestTransport` strips the request URL from `reqwest` errors before
+  converting them, so a credential in a caller URL query is not echoed by
+  `TransportError`.
+- The catalog ships one OCI authority: the `oci-generativeai`/`oci-genai`
+  aliases now resolve to the single `oci` profile whose
+  `OpenAiChatCompletions` target is the literal `/openai/v1` endpoint.
+  The conflicting `/20231130` profile is removed.
 
 ## [0.4.0] - 2026-11-07
 
@@ -57,11 +110,6 @@ All notable changes to `a4mp` are recorded here. Versions follow
   Registration is fail-closed: a duplicated canonical id, an alias
   claimed by two profiles, or an alias spelling another profile's
   canonical id is an `Error::Protocol` collision instead of a silent
-- `Error`'s manual `Debug` projection redacts the provider `code`,
-  `message` and raw response body; the code is copied verbatim from the
-  upstream `error.type`/`error.code` field, so it is not trusted to be a
-  bounded enum. Callers that need them match on `Error::Provider` or use
-  `Display`.
   overwrite.
 - **Breaking:** `OAuthClient` has a new public field, `endpoint_headers`,
   carrying provider-required headers on device and token endpoint posts.

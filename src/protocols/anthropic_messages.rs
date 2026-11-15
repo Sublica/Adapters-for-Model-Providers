@@ -468,6 +468,9 @@ pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u
 pub struct MessagesStreamDecoder {
     parts: HashMap<u64, u32>,
     next_part: u32,
+    /// A terminal event was already emitted; `message_stop` must not
+    /// duplicate it.
+    finished: bool,
 }
 
 impl MessagesStreamDecoder {
@@ -606,6 +609,7 @@ impl crate::transport::SseEventDecoder for MessagesStreamDecoder {
             }
             "message_delta" => {
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.finished = true;
                     out.push(StreamEvent::Finished {
                         stop: Some(stop_reason(reason)),
                     });
@@ -614,8 +618,16 @@ impl crate::transport::SseEventDecoder for MessagesStreamDecoder {
                     out.push(StreamEvent::Usage(decode_usage(u)));
                 }
             }
-            // The stream ends with the SSE body; `ping` is a heartbeat.
-            "message_stop" | "ping" => {}
+            "message_stop" => {
+                // Some providers omit `stop_reason` from `message_delta`.
+                // `message_stop` is still the provider's terminal frame, so
+                // end cleanly instead of reporting an interruption.
+                if !self.finished {
+                    self.finished = true;
+                    out.push(StreamEvent::Finished { stop: None });
+                }
+            }
+            "ping" => {}
             "error" => {
                 return Err(provider_error(None, &v));
             }

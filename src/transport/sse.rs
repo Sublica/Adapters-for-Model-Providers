@@ -43,32 +43,46 @@ impl SseDecoder {
     }
 
     /// Feed bytes; returns every complete frame now decodable.
-    /// `Error::Protocol` when the buffered frame outgrows the cap —
-    /// an unbounded line or separator-less blob is a broken peer.
+    ///
+    /// Complete frames are drained before the cap is applied, so one large
+    /// transport chunk carrying many small frames decodes normally. Only a
+    /// residual *unterminated* frame above the cap is refused — an
+    /// unbounded line or separator-less blob from a broken peer. That
+    /// failure happens after dispatch, so it is `Error::UpstreamProtocol`
+    /// (retry-unsafe): the provider may already have billed the stream.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, Error> {
         self.buf.extend_from_slice(bytes);
-        if self.buf.len() > MAX_FRAME {
-            return Err(Error::Protocol(format!(
-                "SSE frame exceeds {} MiB cap",
-                MAX_FRAME / (1024 * 1024)
-            )));
-        }
         let mut out = Vec::new();
+        // Parse frames in place and drain once at the end. Draining per
+        // frame would move the whole remaining chunk every time, which is
+        // quadratic for a large chunk carrying many small frames.
+        let mut consumed = 0;
+        let mut resume = self.scan;
         loop {
-            match find_frame_end(&self.buf, self.scan) {
-                (Some((frame_len, total)), _) => {
-                    let frame: Vec<u8> = self.buf.drain(..frame_len).collect();
-                    self.buf.drain(..total - frame_len);
-                    self.scan = 0;
-                    if let Some(ev) = parse_frame(&frame) {
+            match find_frame_end(&self.buf, resume) {
+                (Some((frame_end, next_frame)), _) => {
+                    if let Some(ev) = parse_frame(&self.buf[consumed..frame_end]) {
                         out.push(ev);
                     }
+                    consumed = next_frame;
+                    resume = next_frame;
                 }
-                (None, resume) => {
-                    self.scan = resume;
+                (None, next_resume) => {
+                    resume = next_resume;
                     break;
                 }
             }
+        }
+        if consumed > 0 {
+            self.buf.drain(..consumed);
+            resume -= consumed;
+        }
+        self.scan = resume;
+        if self.buf.len() > MAX_FRAME {
+            return Err(Error::UpstreamProtocol(format!(
+                "SSE frame exceeds {} MiB cap",
+                MAX_FRAME / (1024 * 1024)
+            )));
         }
         Ok(out)
     }
@@ -220,6 +234,12 @@ pub trait SseEventDecoder: Send {
     /// `event.data` equal to the protocol's terminator (e.g. `[DONE]`)
     /// produces no events; the stream then ends naturally.
     fn decode(&mut self, event: &SseEvent) -> Result<Vec<StreamEvent>, Error>;
+
+    /// Flush any decoder-held terminal event when the byte stream ends
+    /// without an explicit terminator. The default emits nothing.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        Vec::new()
+    }
 }
 
 /// An SSE byte stream decoded straight into canonical `StreamEvent`s.
@@ -227,6 +247,7 @@ pub struct EventStream {
     inner: SseStream,
     decoder: Box<dyn SseEventDecoder>,
     pending: VecDeque<StreamEvent>,
+    source_finished: bool,
 }
 
 impl EventStream {
@@ -235,6 +256,7 @@ impl EventStream {
             inner: SseStream::new(inner),
             decoder,
             pending: VecDeque::new(),
+            source_finished: false,
         }
     }
 }
@@ -247,13 +269,20 @@ impl Stream for EventStream {
             if let Some(ev) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(ev)));
             }
+            if self.source_finished {
+                return Poll::Ready(None);
+            }
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(frame))) => match self.decoder.decode(&frame) {
                     Ok(events) => self.pending.extend(events),
                     Err(e) => return Poll::Ready(Some(Err(e))),
                 },
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(None) => {
+                    self.source_finished = true;
+                    let events = self.decoder.finish();
+                    self.pending.extend(events);
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }

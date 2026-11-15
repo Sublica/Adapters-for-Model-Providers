@@ -312,9 +312,8 @@ impl Adapter for OpenAiAdapter {
                     http.headers.append(k, v.clone());
                 }
                 let res = self.open_stream(http, ctrl).await?;
-                Ok(Box::pin(EventStream::new(
-                    res.body,
-                    Box::new(openai_chat::ChatStreamDecoder::new()),
+                Ok(crate::transport::normalize_stream(Box::pin(
+                    EventStream::new(res.body, Box::new(openai_chat::ChatStreamDecoder::new())),
                 )))
             }
             Protocol::OpenAiResponses => {
@@ -325,9 +324,11 @@ impl Adapter for OpenAiAdapter {
                     http.headers.append(k, v.clone());
                 }
                 let res = self.open_stream(http, ctrl).await?;
-                Ok(Box::pin(EventStream::new(
-                    res.body,
-                    Box::new(openai_responses::ResponsesStreamDecoder::new()),
+                Ok(crate::transport::normalize_stream(Box::pin(
+                    EventStream::new(
+                        res.body,
+                        Box::new(openai_responses::ResponsesStreamDecoder::new()),
+                    ),
                 )))
             }
             ref other => Err(Error::Unsupported(format!(

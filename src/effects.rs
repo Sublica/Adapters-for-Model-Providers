@@ -123,8 +123,12 @@ pub trait EffectHost: Send + Sync {
     /// Present an authorization URL to the user: open a browser, show
     /// a QR code or display text — the host chooses.
     async fn present_url(&self, url: &url::Url, ctrl: &RequestControl) -> Result<(), Error> {
-        let _ = ctrl;
-        Err(Error::Unsupported(format!("host cannot present {url}")))
+        let _ = (url, ctrl);
+        // Never interpolate the URL: authorization and device-flow URLs
+        // carry `state`, PKCE values and user codes in their query.
+        Err(Error::Unsupported(
+            "host cannot present authorization URLs".into(),
+        ))
     }
 
     /// Await the provider's redirect and return the full callback URL.

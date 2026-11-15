@@ -572,10 +572,20 @@ pub fn profiles() -> Vec<ProviderProfile> {
             targets: vec![target(CHAT, "https://api.poe.com/v1")],
             catalogue: Some("poe"),
         },
+        // One OCI authority. `/openai/v1` is the OpenAI-compatible chat
+        // surface; OCI's native `/20231130` API is a different protocol
+        // and must not be declared as `OpenAiChatCompletions`. The
+        // endpoint is literal, so the region selector is a label rather
+        // than an unsubstituted `{region}` template.
         ProviderProfile {
             id: "oci".into(),
             name: "OCI Generative AI",
-            aliases: &["oracle", "oci-generative-ai"],
+            aliases: &[
+                "oracle",
+                "oci-generativeai",
+                "oci-generative-ai",
+                "oci-genai",
+            ],
             auth: vec![AuthSpec::ApiKey, AuthSpec::CloudIdentity],
             targets: vec![region(
                 CHAT,

@@ -8,7 +8,7 @@ use std::pin::Pin;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::refusal::{FailureClass, RefusalMetadata};
+use crate::refusal::{FailureClass, RefusalMetadata, RetryMetadata};
 use crate::transport::TransportError;
 
 /// A pull-based event or byte stream. Backpressure flows to the caller;
@@ -119,12 +119,40 @@ pub struct ModelRef {
 /// A model reported by live endpoint discovery. Reported presence is an
 /// observed claim for that account/endpoint — never a verified-capability
 /// or entitlement statement.
-#[derive(Clone, Debug, Default)]
+///
+/// The struct is the extensible model-metadata contract: `id` and
+/// `owned_by` are the only cross-vendor fields, and every provider-native
+/// field (context window, latency/cost labels, deployment details, …) is
+/// preserved in `extensions` under its own key. Serialization flattens
+/// those keys into the same object, so a gateway can forward or store the
+/// metadata without a schema change while unknown keys survive a round
+/// trip.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
     /// Provider-native model fields not represented above.
+    #[serde(flatten)]
     pub extensions: Extensions,
+}
+
+impl ModelInfo {
+    /// Look up one provider-native metadata slot.
+    pub fn extension(&self, key: &str) -> Option<&serde_json::Value> {
+        self.extensions.get(key)
+    }
+
+    /// Insert or replace a provider-native metadata slot.
+    pub fn set_extension(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> &mut Self {
+        self.extensions.insert(key.into(), value.into());
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +177,11 @@ pub enum OperationKind {
 }
 
 /// Whether a failed operation may be repeated without replaying billed work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Serializes as `safe` / `unsafe` so retry metadata can cross a process or
+/// wire boundary without a second vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RetrySafety {
     /// Safe: the provider did not accept or bill the work (connect refused,
     /// local pre-send validation/conversion, explicit rejection, idempotent
@@ -499,6 +531,32 @@ pub enum PartKind {
     Other,
 }
 
+/// Why a streaming operation ended before its provider's terminal frame.
+///
+/// Transport framing differs per vendor (SSE `[DONE]`, Anthropic
+/// `message_stop`, Gemini's final chunk, NDJSON `done`), so the SDK
+/// normalizes the *outcome*: an interrupted stream is one canonical event
+/// regardless of which byte framing broke.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum InterruptCause {
+    /// The byte stream closed after a complete frame but before the
+    /// provider's terminal frame.
+    UnexpectedEof,
+    /// A frame or line was cut in the middle of its bytes.
+    TruncatedFrame,
+    /// The transport reported a failure after the stream started.
+    Transport,
+    /// The provider reported an in-band error, including a rate limit or
+    /// overload. The `Error` item carries the structured retry metadata.
+    ProviderError,
+    /// The host cancelled the request.
+    Cancelled,
+    /// A provider-native cause kept verbatim.
+    Other(String),
+}
+
 /// Incremental events of a streaming operation. A complete buffered
 /// response is never required; partial progress survives failures.
 #[derive(Clone, Debug)]
@@ -537,6 +595,26 @@ pub enum StreamEvent {
     Usage(Usage),
     /// Terminal event with the final stop reason.
     Finished { stop: Option<StopReason> },
+    /// The stream ended without the provider's terminal frame. Events
+    /// already delivered stay valid partial output; `incomplete_tool_calls`
+    /// says whether one or more tool calls were still streaming arguments
+    /// (such a call must not be replayed as if it were complete). The host
+    /// decides whether to retry, fail over or surface the partial output.
+    Interrupted {
+        cause: InterruptCause,
+        incomplete_tool_calls: bool,
+    },
+}
+
+impl StreamEvent {
+    /// Whether this event terminates the stream (`Finished` or
+    /// `Interrupted`). Exactly one such event ends a normalized stream.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            StreamEvent::Finished { .. } | StreamEvent::Interrupted { .. }
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -823,10 +901,6 @@ pub enum Error {
     Cancelled,
 }
 
-impl Error {
-    /// Build a provider error, deriving the structured refusal metadata
-    /// from the status, code, message, body and response headers.
-    pub(crate) fn provider(
 /// `Debug` is a diagnostic projection, not a payload dump. The provider
 /// `code`, `message` and `raw` are redacted because rejection bodies can
 /// echo credentials, prompts or account identifiers; `code` is copied
@@ -871,6 +945,10 @@ impl fmt::Debug for Error {
     }
 }
 
+impl Error {
+    /// Build a provider error, deriving the structured refusal metadata
+    /// from the status, code, message, body and response headers.
+    pub(crate) fn provider(
         status: Option<u16>,
         code: Option<String>,
         message: String,
@@ -954,6 +1032,50 @@ impl fmt::Debug for Error {
             _ => None,
         }
     }
+
+    /// The unified retry/failover decision for a provider rejection.
+    ///
+    /// This is the shape a gateway consumes: the A4AA refusal class and the
+    /// provider's advertised delay, plus A4MP's replay-safety judgment and a
+    /// concrete backoff. `None` means the error is not a provider rejection
+    /// (transport, local validation, conversion, credential or cancellation),
+    /// so route policy stays with the host.
+    ///
+    /// The decision is intentionally factual, not a routing command: an
+    /// overloaded provider is `retryable` even when replaying the same call
+    /// is `unsafe`, leaving a gateway free to fail over to another route
+    /// while still knowing billed work may have run.
+    pub fn retry_metadata(&self) -> Option<RetryMetadata> {
+        match self {
+            Error::Provider {
+                failure_class,
+                retry_after_ms,
+                retry,
+                ..
+            } => Some(RetryMetadata::new(*failure_class, *retry_after_ms, *retry)),
+            _ => None,
+        }
+    }
+
+    /// Normalized cause for an error that ended a stream.
+    ///
+    /// This is the `Err` counterpart to [`StreamEvent::Interrupted`]: a
+    /// host that receives an error mid-stream can classify it in the same
+    /// vocabulary as a silent end-of-stream. `None` means the error is a
+    /// local, pre-dispatch failure (validation, conversion, credentials or
+    /// unsupported operation), so no stream existed to interrupt.
+    pub fn interrupt_cause(&self) -> Option<InterruptCause> {
+        match self {
+            Error::Transport(_) => Some(InterruptCause::Transport),
+            Error::Provider { .. } => Some(InterruptCause::ProviderError),
+            Error::UpstreamProtocol(_) => Some(InterruptCause::TruncatedFrame),
+            Error::Cancelled => Some(InterruptCause::Cancelled),
+            Error::Unsupported(_)
+            | Error::Conversion { .. }
+            | Error::Credential(_)
+            | Error::Protocol(_) => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1089,18 @@ impl fmt::Debug for Error {
 #[async_trait::async_trait]
 pub trait Adapter: Send + Sync {
     fn target(&self) -> &ServiceTarget;
+
+    /// Native capability matrix for this bound target.
+    ///
+    /// The matrix is a description, not a filter: parameters without a
+    /// typed canonical field remain reachable through request
+    /// [`Extensions`], and no provider-native capability is removed to
+    /// reach a cross-vendor intersection. The default derives the matrix
+    /// from the target's protocol family; adapters with narrower or wider
+    /// native surfaces override it.
+    fn capabilities(&self) -> crate::capabilities::CapabilityMatrix {
+        crate::capabilities::CapabilityMatrix::for_target(self.target())
+    }
 
     fn unsupported(&self, op: &'static str) -> Error {
         Error::Unsupported(format!(

@@ -9,6 +9,7 @@
 pub mod api;
 pub mod auth;
 pub mod broker;
+pub mod capabilities;
 pub mod catalog;
 pub mod effects;
 pub mod oauth;
@@ -21,6 +22,7 @@ pub mod wire;
 
 pub use api::*;
 pub use auth::*;
+pub use capabilities::*;
 pub use catalog::{
     AuthSpec, Catalog, CatalogFreshness, Client, ModelCatalogCache, ModelCatalogSnapshot,
     ProviderProfile, RefreshClaim, ServiceDef,

@@ -888,3 +888,70 @@ async fn foreign_reasoning_replay_is_rejected() {
     let err = a.chat(req, &RequestControl::default()).await.unwrap_err();
     assert!(matches!(err, Error::Unsupported(_)));
 }
+
+#[tokio::test]
+async fn truncated_event_stream_reports_canonical_interruption() {
+    // Event-stream framing is not SSE, but the canonical outcome is the
+    // same as every other vendor: one `Interrupted` terminal event.
+    let mut bytes = Vec::new();
+    bytes.extend(event("messageStart", json!({"role": "assistant"})));
+    bytes.extend(event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex": 0, "delta": {"text": "partial"}}),
+    ));
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![leak_ascii(bytes)]));
+    let events = collect(
+        adapter(t)
+            .chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta { text, .. } if text == "partial"))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::Interrupted {
+            cause: InterruptCause::UnexpectedEof,
+            incomplete_tool_calls: false,
+        })
+    ));
+}
+
+#[tokio::test]
+async fn truncated_tool_use_reports_incomplete_arguments() {
+    let mut bytes = Vec::new();
+    bytes.extend(event("messageStart", json!({"role": "assistant"})));
+    bytes.extend(event(
+        "contentBlockStart",
+        json!({"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tu_1", "name": "lookup"}}}),
+    ));
+    bytes.extend(event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"city\":"}}}),
+    ));
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![leak_ascii(bytes)]));
+    let events = collect(
+        adapter(t)
+            .chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::Interrupted {
+            cause: InterruptCause::UnexpectedEof,
+            incomplete_tool_calls: true,
+        })
+    ));
+}

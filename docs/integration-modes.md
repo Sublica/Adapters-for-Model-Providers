@@ -40,6 +40,29 @@ Layers, top to bottom (depend only on what you use):
 - `transport` + `auth` — optional async adapter layer (`Adapter`,
   `Transport`, `CredentialResolver`) for hosts that don't bring their own.
 
+A gateway that routes around a refusal should read
+`Error::retry_metadata()` rather than match HTTP statuses. The exported
+`RetryMetadata` keeps the A4AA `failureClass` / `retryAfterMs` pair and adds
+`retryable`, `retrySafety` and `backoffMs`; 429 is `rate_limited`, while 503
+and 529 are both `model_overloaded`. Use `should_retry()` for a same-route
+replay and `failover_eligible()` for the transient half when choosing a
+different route.
+
+### Capability facts and interruption outcomes
+
+`Adapter::capabilities()` returns a serializable native matrix (declared
+parameters, modalities, thinking, cache, tool-call shape, plus open
+`extensions` slots including `LATENCY_LABEL` / `COST_LABEL`). It is
+descriptive, not restrictive: provider-native parameters without a typed
+field travel through request `extensions`, so routing policy can compare
+capabilities instead of assuming a common minimum.
+
+Streaming relay should treat `StreamEvent::Interrupted` as a real outcome,
+not as a terminator equivalent to `Finished`. It carries an
+`InterruptCause` and an `incomplete_tool_calls` flag; a truncated tool call
+must not be replayed as complete. In-band rate limits stay
+`Error::Provider`, so `retry_metadata()` remains the routing input.
+
 ## Skills
 
 - `skills/sdk/` — embedding guidance (canonical types, codec layering,

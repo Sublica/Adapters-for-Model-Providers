@@ -229,8 +229,8 @@ impl Adapter for BedrockAdapter {
         }
         self.sign_request(&mut http, &credential)?;
         let res = self.open_stream(http, ctrl).await?;
-        Ok(Box::pin(bedrock_converse::ConverseEventStream::new(
-            res.body,
+        Ok(crate::transport::normalize_stream(Box::pin(
+            bedrock_converse::ConverseEventStream::new(res.body),
         )))
     }
 }

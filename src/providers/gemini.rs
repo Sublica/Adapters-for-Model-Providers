@@ -251,9 +251,11 @@ impl Adapter for GeminiAdapter {
             http.headers.append(k, v.clone());
         }
         let res = self.open_stream(http, ctrl).await?;
-        Ok(Box::pin(EventStream::new(
-            res.body,
-            Box::new(gemini_generate::GenerateStreamDecoder::new()),
+        Ok(crate::transport::normalize_stream(Box::pin(
+            EventStream::new(
+                res.body,
+                Box::new(gemini_generate::GenerateStreamDecoder::new()),
+            ),
         )))
     }
 

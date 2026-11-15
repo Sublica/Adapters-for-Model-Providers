@@ -364,15 +364,34 @@ fn sse_decoder_handles_crlf_and_split_frames() {
 }
 
 #[test]
-fn sse_decoder_bounds_frame_memory_and_resumes_scan() {
+fn sse_decoder_bounds_residual_frame_memory_after_draining_frames() {
     let mut dec = SseDecoder::new();
     // An unterminated blob past the 8 MiB cap is a broken peer, not
-    // more buffering.
+    // more buffering. Dispatch already happened, so replay is unsafe.
     let big = vec![b'x'; 9 * 1024 * 1024];
     match dec.feed(&big) {
-        Err(Error::Protocol(m)) => assert!(m.contains("cap"), "{m}"),
-        other => panic!("expected Protocol error, got {other:?}"),
+        Err(e @ Error::UpstreamProtocol(_)) => {
+            assert!(e.to_string().contains("cap"), "{e}");
+            assert_eq!(e.retry_safety(), RetrySafety::Unsafe);
+        }
+        other => panic!("expected UpstreamProtocol error, got {other:?}"),
     }
+
+    // One chunk larger than the cap that consists entirely of complete
+    // small frames must decode; the cap applies to the residual frame,
+    // not to the transport chunk.
+    let frame = b"data: x\n\n";
+    let count = (8 * 1024 * 1024) / frame.len() + 1;
+    let mut chunk = Vec::with_capacity(count * frame.len());
+    for _ in 0..count {
+        chunk.extend_from_slice(frame);
+    }
+    assert!(chunk.len() > 8 * 1024 * 1024);
+    let mut dec = SseDecoder::new();
+    let events = dec.feed(&chunk).unwrap();
+    assert_eq!(events.len(), count);
+    assert_eq!(events[0].data, "x");
+    assert!(dec.finish().is_empty());
 
     // A separator split across three feeds still frames correctly; the
     // scan cursor backs up to the incomplete `\n` lookahead.

@@ -6,7 +6,6 @@
   {"event": "text_delta", "index": 1, "text": "Done."},
   {"event": "part_finished", "index": 0},
   {"event": "part_finished", "index": 1},
-  {"event": "finished", "stop": "complete"},
   {
     "event": "usage",
     "input_tokens": 100,
@@ -17,5 +16,6 @@
       "prompt_cache_hit_tokens": 64,
       "prompt_cache_miss_tokens": 36
     }
-  }
+  },
+  {"event": "finished", "stop": "complete"}
 ]

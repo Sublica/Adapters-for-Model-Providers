@@ -7,7 +7,6 @@
   {"event": "text_delta", "index": 1, "text": " is 42."},
   {"event": "part_finished", "index": 0},
   {"event": "part_finished", "index": 1},
-  {"event": "finished", "stop": "complete"},
   {
     "event": "usage",
     "input_tokens": 120,
@@ -21,5 +20,6 @@
         "rejected_prediction_tokens": 0
       }
     }
-  }
+  },
+  {"event": "finished", "stop": "complete"}
 ]

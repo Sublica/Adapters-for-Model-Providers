@@ -229,9 +229,8 @@ impl Adapter for OllamaAdapter {
             http.headers.append(k, v.clone());
         }
         let res = self.open_stream(http, ctrl).await?;
-        Ok(Box::pin(ollama::NdjsonEventStream::new(
-            res.body,
-            Box::new(ollama::ChatStreamDecoder::new()),
+        Ok(crate::transport::normalize_stream(Box::pin(
+            ollama::NdjsonEventStream::new(res.body, Box::new(ollama::ChatStreamDecoder::new())),
         )))
     }
 

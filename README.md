@@ -158,6 +158,36 @@ reset headers and Google's `RetryInfo.retryDelay` body detail. The
 `refusal` module exposes the same parsers directly for hosts that keep
 their own transport loop.
 
+### One retry decision for a gateway
+
+`Error::retry_metadata()` turns a provider rejection into the shape a
+router can consume without re-deriving policy from status codes:
+
+```json
+{
+  "failureClass": "rate_limited",
+  "retryAfterMs": 30000,
+  "retryable": true,
+  "retrySafety": "safe",
+  "backoffMs": 30000
+}
+```
+
+`failureClass` and `retryAfterMs` keep the A4AA spellings. `retryable`
+means the class is transient (`rate_limited` or `model_overloaded`), so
+another attempt or route can succeed. `retrySafety` is the billing
+boundary: `safe` means the provider did not accept or bill the work;
+`unsafe` means it may have. `backoffMs` is the delay to apply before the
+next attempt — the advertised delay, or a class default (1 s for a rate
+limit, 2 s for an overload). It is absent when the class is not
+retryable, even if the provider advertised a reset time.
+
+429 maps to `rate_limited`; 503 and 529 both map to `model_overloaded`
+with identical retry fields, so a router never has to special-case two
+overload statuses. `RetryMetadata::should_retry()` is true only when the
+failure is transient *and* replay-safe; `failover_eligible()` reports
+the transient half alone, leaving the route decision with the host.
+
 ## Cached model discovery
 
 `Adapter::models` reports live account state. A host that keeps a model
@@ -197,6 +227,45 @@ immediately). A successful discovery that returns no models is still a
 fresh snapshot; only a cache with no completed discovery is `Empty`.
 Dropping a claim releases the refresh slot without replacing the previous
 directory, so a failed or cancelled discovery cannot erase known models.
+
+## Native capability matrices
+
+`Adapter::capabilities` describes the bound target's native surface instead
+of a lowest-common-denominator feature list: declared parameters (typed or
+extension-carried), input/output modalities, thinking and cache behavior,
+and the wire tool-call shape. Parameters without a typed field remain
+reachable through request `extensions`; nothing is removed to satisfy a
+cross-vendor intersection.
+
+```rust,no_run
+# use a4mp::*;
+# async fn example(adapter: &dyn Adapter) -> Result<(), Error> {
+let matrix = adapter.capabilities();
+let _effort = matrix.thinking.control_parameter.as_deref();
+let _native = matrix.accepts_parameter("reasoning_effort");
+let _tools = &matrix.tool_calls.format;
+
+// Latency and cost labels are open extension slots, not a closed enum.
+let routed = matrix
+    .with_label(LATENCY_LABEL, "low")
+    .with_label(COST_LABEL, "premium");
+let _wire = serde_json::to_value(&routed).unwrap();
+# Ok(())
+# }
+```
+
+`ModelInfo` uses the same open contract: `id` and `ownedBy` are canonical and
+every provider-native field is preserved in `extensions` (flattened when
+serialized). A gateway can forward or store model metadata without a schema
+change.
+
+A canonical chat stream always ends with exactly one terminal event:
+`Finished` when the provider's terminator arrived, or `Interrupted` when the
+body ended first. `Interrupted` carries a normalized `InterruptCause` and
+`incomplete_tool_calls`, so a truncated tool call is never mistaken for a
+complete one; an in-band rate-limit error stays an `Error::Provider` with
+`retry_metadata()`. The host still decides whether to stay, retry or fail
+over.
 
 ## Coverage status
 

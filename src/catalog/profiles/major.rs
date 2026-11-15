@@ -505,17 +505,5 @@ pub fn profiles() -> Vec<ProviderProfile> {
             )],
             catalogue: Some("cloudflare-workers-ai"),
         },
-        ProviderProfile {
-            id: "oci-generativeai".into(),
-            name: "OCI Generative AI",
-            aliases: &["oci-genai"],
-            auth: vec![AuthSpec::CloudIdentity],
-            targets: vec![region(
-                CHAT,
-                "https://inference.generativeai.{region}.oci.oraclecloud.com/20231130",
-                "us-chicago-1",
-            )],
-            catalogue: Some("oci-generativeai"),
-        },
     ]
 }

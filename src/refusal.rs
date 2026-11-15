@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::api::RetrySafety;
+
 /// The structured reason a provider refused a request.
 ///
 /// This is the A4AA cross-vendor vocabulary: quota exhaustion, a
@@ -41,7 +43,39 @@ impl FailureClass {
             Self::AuthExpired => "auth_expired",
         }
     }
+
+    /// Whether the class is transient: another attempt, possibly on a
+    /// different route, can succeed without an operator changing the
+    /// account or credentials.
+    ///
+    /// This is a statement about the failure cause, not about billing. A
+    /// 503/529 overload is transient even though replaying a request that
+    /// may already have run is [`RetrySafety::Unsafe`].
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::RateLimited | Self::ModelOverloaded)
+    }
+
+    /// The fallback backoff A4MP reports when a transient refusal did not
+    /// advertise its own retry delay.
+    ///
+    /// The values are deliberately short and class-based: one second for a
+    /// short-term rate limit, two seconds for an overloaded model. A host
+    /// that owns a longer policy can use this as the floor, never as a
+    /// promise that a single retry is enough.
+    pub fn default_backoff_ms(self) -> Option<u64> {
+        match self {
+            Self::RateLimited => Some(RATE_LIMITED_BACKOFF_MS),
+            Self::ModelOverloaded => Some(MODEL_OVERLOADED_BACKOFF_MS),
+            Self::QuotaExhausted | Self::AuthExpired => None,
+        }
+    }
 }
+
+/// Fallback backoff for a short-term rate limit that advertised no delay.
+pub const RATE_LIMITED_BACKOFF_MS: u64 = 1_000;
+
+/// Fallback backoff for an overloaded model that advertised no delay.
+pub const MODEL_OVERLOADED_BACKOFF_MS: u64 = 2_000;
 
 impl fmt::Display for FailureClass {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,6 +102,84 @@ impl RefusalMetadata {
     /// Whether the provider supplied either refusal field.
     pub fn is_present(self) -> bool {
         self.failure_class.is_some() || self.retry_after_ms.is_some()
+    }
+}
+
+/// A gateway-facing retry decision for a provider rejection.
+///
+/// It extends [`RefusalMetadata`] with the two facts a router needs before it
+/// retries the same route or fails over to another one:
+///
+/// - `retryable` says the failure class is transient (rate limit or model
+///   overload). It is independent of billing safety: a 503/529 is retryable
+///   even when the same request must not be replayed blindly.
+/// - `retry_safety` is A4MP's billing boundary. `safe` means the provider did
+///   not accept or bill the work; `unsafe` means it may have.
+/// - `backoff_ms` is the delay to apply before the next attempt: the delay the
+///   provider advertised, or a class default when it advertised none. It is
+///   absent when no retry or failover is indicated.
+///
+/// The A4AA field names stay unchanged (`failureClass`, `retryAfterMs`), so a
+/// host already reading a refusal can adopt this shape without a second
+/// parser. Serialization is camelCase and the enum values are lowercase
+/// snake_case, making every field unambiguous on the wire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryMetadata {
+    /// The A4AA failure class, when the response identifies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<FailureClass>,
+    /// The delay the provider advertised, in milliseconds, even when the
+    /// class is not retryable (a quota response may still say when it resets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// Whether the failure is transient and another attempt can succeed.
+    pub retryable: bool,
+    /// Whether an automatic replay could repeat billed work.
+    pub retry_safety: RetrySafety,
+    /// The effective backoff before another attempt, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<u64>,
+}
+
+impl RetryMetadata {
+    /// Build the metadata from one provider rejection.
+    pub fn new(
+        failure_class: Option<FailureClass>,
+        retry_after_ms: Option<u64>,
+        retry_safety: RetrySafety,
+    ) -> Self {
+        let retryable = failure_class.is_some_and(FailureClass::is_retryable);
+        let backoff_ms = if retryable {
+            Some(
+                retry_after_ms
+                    .or_else(|| failure_class.and_then(FailureClass::default_backoff_ms))
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+        Self {
+            failure_class,
+            retry_after_ms,
+            retryable,
+            retry_safety,
+            backoff_ms,
+        }
+    }
+
+    /// Whether the same request may be retried after `backoff_ms` without
+    /// risking a repeated charge: transient and replay-safe.
+    pub fn should_retry(&self) -> bool {
+        self.retryable && self.retry_safety == RetrySafety::Safe
+    }
+
+    /// Whether another route is worth trying for this transient failure.
+    ///
+    /// This does not by itself prove replay safety; a gateway that bills the
+    /// caller for upstream work should also consult [`Self::retry_safety`].
+    pub fn failover_eligible(&self) -> bool {
+        self.retryable
     }
 }
 

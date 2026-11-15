@@ -980,7 +980,7 @@ impl Adapter for ExternalAdapter {
     ) -> Result<DynStream<'static, StreamEvent>, Error> {
         self.resolve_media(&mut req, ctrl).await?;
         let session = self.open_session(&req, ctrl).await?;
-        Ok(Box::pin(session))
+        Ok(crate::transport::normalize_stream(Box::pin(session)))
     }
 }
 

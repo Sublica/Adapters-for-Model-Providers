@@ -633,3 +633,30 @@ async fn empty_target_profile_reports_unsupported_not_panic() {
         Ok(_) => panic!("expected Unsupported, got Ok"),
     }
 }
+
+#[test]
+fn oci_has_one_openai_compatible_authority() {
+    let catalog = Catalog::default();
+    // The published id is canonical; the alternate spellings are
+    // aliases of the same profile rather than a second profile with a
+    // different base path.
+    for spelling in ["oci", "oci-generativeai", "oci-genai", "oracle"] {
+        let profile = catalog
+            .resolve(spelling)
+            .unwrap_or_else(|| panic!("{spelling} must resolve to the single OCI profile"));
+        assert_eq!(profile.id.as_str(), "oci", "{spelling}");
+        let target = profile
+            .target_for(&Protocol::OpenAiChatCompletions, None)
+            .unwrap();
+        assert_eq!(
+            target.base_url.as_str(),
+            "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com/openai/v1",
+            "{spelling}"
+        );
+        assert_eq!(target.region.as_deref(), Some("us-chicago-1"));
+        // No placeholder survives binding, and the native 20231130
+        // surface is not advertised as OpenAI-compatible.
+        assert!(!target.base_url.as_str().contains('{'));
+        assert!(!target.base_url.as_str().contains("20231130"));
+    }
+}
