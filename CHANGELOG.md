@@ -23,6 +23,11 @@ All notable changes to `a4mp` are recorded here. Versions follow
 - Every provider adapter now passes the real response headers into its
   status-error path, so 429/529 responses retain the advertised retry
   delay instead of dropping it with the response.
+- `catalog::ModelCatalogCache` caches `Adapter::models` results with
+  TTL-based `CatalogFreshness::{Empty, Fresh, Stale}` expiry and
+  caller-driven, single-flight refresh. Snapshot reads are local and never
+  start or await discovery, so cold start cannot block on a provider;
+  readers keep the previous snapshot while a refresh is in flight.
 
 ### Changed
 

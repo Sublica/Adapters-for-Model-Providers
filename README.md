@@ -158,6 +158,46 @@ reset headers and Google's `RetryInfo.retryDelay` body detail. The
 `refusal` module exposes the same parsers directly for hosts that keep
 their own transport loop.
 
+## Cached model discovery
+
+`Adapter::models` reports live account state. A host that keeps a model
+directory can store it in `catalog::ModelCatalogCache`: reading a snapshot
+is a local lookup that never starts or waits on a request, so a cold start
+returns `Empty` immediately. Discovery stays caller-driven and
+single-flight, and readers keep the previous snapshot (marked stale) for
+the whole refresh:
+
+```rust,no_run
+# use std::time::{Duration, SystemTime};
+# use a4mp::*;
+# async fn example(adapter: &dyn Adapter, ctrl: &RequestControl) -> Result<(), Error> {
+let cache = a4mp::catalog::ModelCatalogCache::new(Duration::from_secs(300));
+
+// Cold start: a local read, no network request.
+let snapshot = cache.snapshot(SystemTime::now());
+if snapshot.needs_refresh() {
+    if let Some(claim) = cache.try_claim_refresh(SystemTime::now()) {
+        match adapter.models(ctrl).await {
+            Ok(models) => {
+                claim.complete(models, SystemTime::now());
+            }
+            Err(_) => {
+                // Keep the stale (or empty) snapshot; the slot is freed.
+                claim.abandon();
+            }
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+A snapshot expires at exactly `fetched_at + ttl` (a zero TTL expires
+immediately). A successful discovery that returns no models is still a
+fresh snapshot; only a cache with no completed discovery is `Empty`.
+Dropping a claim releases the refresh slot without replacing the previous
+directory, so a failed or cancelled discovery cannot erase known models.
+
 ## Coverage status
 
 Provider profiles are declarative data with documented endpoints; binding

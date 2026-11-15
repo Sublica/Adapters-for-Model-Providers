@@ -21,7 +21,10 @@ pub mod wire;
 
 pub use api::*;
 pub use auth::*;
-pub use catalog::{AuthSpec, Catalog, Client, ProviderProfile, ServiceDef};
+pub use catalog::{
+    AuthSpec, Catalog, CatalogFreshness, Client, ModelCatalogCache, ModelCatalogSnapshot,
+    ProviderProfile, RefreshClaim, ServiceDef,
+};
 pub use effects::*;
 pub use providers::*;
 pub use refusal::*;

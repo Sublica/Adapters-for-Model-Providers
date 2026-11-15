@@ -5,7 +5,9 @@
 //! The registry reconciles them; it never manufactures capability or
 //! availability claims.
 
+mod freshness;
 mod profiles;
+pub use freshness::{CatalogFreshness, ModelCatalogCache, ModelCatalogSnapshot, RefreshClaim};
 pub use profiles::builtin_profiles;
 
 use std::collections::HashMap;
