@@ -57,6 +57,11 @@ All notable changes to `a4mp` are recorded here. Versions follow
   Registration is fail-closed: a duplicated canonical id, an alias
   claimed by two profiles, or an alias spelling another profile's
   canonical id is an `Error::Protocol` collision instead of a silent
+- `Error`'s manual `Debug` projection redacts the provider `code`,
+  `message` and raw response body; the code is copied verbatim from the
+  upstream `error.type`/`error.code` field, so it is not trusted to be a
+  bounded enum. Callers that need them match on `Error::Provider` or use
+  `Display`.
   overwrite.
 - **Breaking:** `OAuthClient` has a new public field, `endpoint_headers`,
   carrying provider-required headers on device and token endpoint posts.

@@ -351,3 +351,43 @@ fn process_spec_debug_hides_local_paths() {
     assert!(!debug.contains("tools"), "{debug}");
     assert!(debug.contains("cwd: None"), "{debug}");
 }
+#[test]
+fn error_debug_redacts_provider_message_and_raw_body() {
+    let echoed = fixture_token("echoed-credential");
+    let error = Error::Provider {
+        status: Some(401),
+        // `code` is copied from the upstream `error.type`/`error.code`
+        // field, so it is not a bounded enum and can carry a credential.
+        code: Some(format!("invalid_api_key-{echoed}")),
+        message: format!("rejected key {echoed}"),
+        retry: RetrySafety::Safe,
+        raw: Some(serde_json::json!({"error": {"message": echoed}})),
+        failure_class: None,
+        retry_after_ms: None,
+    };
+
+    let debug = format!("{error:?}");
+    assert!(
+        !debug.contains(&echoed),
+        "Error Debug leaked provider payload: {debug}"
+    );
+    assert!(
+        !debug.contains("invalid_api_key"),
+        "Error Debug leaked the upstream-controlled code: {debug}"
+    );
+    assert!(debug.contains("401"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+
+    // The payload remains available to callers that explicitly match
+    // the variant; Debug is the log-safe projection, not the only door.
+    match error {
+        Error::Provider {
+            code, message, raw, ..
+        } => {
+            assert!(code.unwrap().contains(&echoed));
+            assert!(message.contains(&echoed));
+            assert!(raw.unwrap()["error"]["message"] == echoed);
+        }
+        other => panic!("expected Provider error, got {other:?}"),
+    }
+}
