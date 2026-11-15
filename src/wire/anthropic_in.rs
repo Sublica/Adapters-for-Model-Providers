@@ -91,6 +91,12 @@ fn decode_system(
             for (i, block) in blocks.iter().enumerate() {
                 match block {
                     Value::Object(b) if b["type"].as_str() == Some("text") => {
+                        // `cache_control` and other per-block hints have no
+                        // canonical slot; report them instead of dropping
+                        // them silently.
+                        for key in extra_keys(b, &["type", "text"]) {
+                            loss(report, LossKind::Lossy, format!("system[{i}].{key}"));
+                        }
                         out.push(ContentPart::Text {
                             text: b["text"].as_str().unwrap_or_default().to_owned(),
                         });

@@ -1,0 +1,21 @@
+[
+  {"event": "part_started", "index": 0, "kind": "reasoning"},
+  {"event": "reasoning_delta", "index": 0, "text": "We need "},
+  {"event": "reasoning_delta", "index": 0, "text": "cache."},
+  {"event": "part_started", "index": 1, "kind": "text"},
+  {"event": "text_delta", "index": 1, "text": "Done."},
+  {"event": "part_finished", "index": 0},
+  {"event": "part_finished", "index": 1},
+  {"event": "finished", "stop": "complete"},
+  {
+    "event": "usage",
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "extensions": {
+      "prompt_tokens_details": {"cached_tokens": 64},
+      "completion_tokens_details": {"reasoning_tokens": 12},
+      "prompt_cache_hit_tokens": 64,
+      "prompt_cache_miss_tokens": 36
+    }
+  }
+]

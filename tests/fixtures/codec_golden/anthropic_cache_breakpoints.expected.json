@@ -1,0 +1,14 @@
+{
+  "losses": [
+    "system[0].cache_control",
+    "messages[0].content[0].cache_control",
+    "tools[0].cache_control"
+  ],
+  "system_parts": ["stable system prompt", "volatile suffix"],
+  "user_parts": ["long document"],
+  "assistant_parts": [
+    {"kind": "reasoning", "summary": "memo", "cache_control": {"type": "ephemeral"}},
+    {"kind": "text", "text": "ok"}
+  ],
+  "tool_names": ["lookup"]
+}

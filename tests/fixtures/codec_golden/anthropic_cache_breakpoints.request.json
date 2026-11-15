@@ -1,0 +1,45 @@
+{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 256,
+  "stream": true,
+  "system": [
+    {
+      "type": "text",
+      "text": "stable system prompt",
+      "cache_control": {"type": "ephemeral"}
+    },
+    {"type": "text", "text": "volatile suffix"}
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "long document",
+          "cache_control": {"type": "ephemeral", "ttl": "1h"}
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "memo",
+          "signature": "sig-1",
+          "cache_control": {"type": "ephemeral"}
+        },
+        {"type": "text", "text": "ok"}
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "lookup",
+      "description": "search",
+      "input_schema": {"type": "object"},
+      "cache_control": {"type": "ephemeral"}
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+[
+  {
+    "event": "usage",
+    "input_tokens": 25,
+    "output_tokens": 1,
+    "extensions": {
+      "cache_creation_input_tokens": 10,
+      "cache_read_input_tokens": 200,
+      "service_tier": "standard"
+    }
+  },
+  {"event": "part_started", "index": 0, "kind": "reasoning"},
+  {"event": "reasoning_delta", "index": 0, "text": "Consider "},
+  {"event": "reasoning_delta", "index": 0, "text": "the cache."},
+  {
+    "event": "native",
+    "part_index": 0,
+    "value": {"type": "signature_delta", "signature": "sig-fixture"}
+  },
+  {"event": "part_finished", "index": 0},
+  {"event": "part_started", "index": 1, "kind": "text"},
+  {"event": "text_delta", "index": 1, "text": "Cached context"},
+  {"event": "part_finished", "index": 1},
+  {"event": "finished", "stop": "complete"},
+  {
+    "event": "usage",
+    "input_tokens": null,
+    "output_tokens": 12,
+    "extensions": {"cache_read_input_tokens": 200}
+  }
+]

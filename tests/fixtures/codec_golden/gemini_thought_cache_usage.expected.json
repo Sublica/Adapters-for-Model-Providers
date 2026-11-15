@@ -1,0 +1,33 @@
+[
+  {"event": "part_started", "index": 0, "kind": "reasoning"},
+  {"event": "reasoning_delta", "index": 0, "text": "Plan "},
+  {"event": "reasoning_delta", "index": 0, "text": "the cache."},
+  {
+    "event": "native",
+    "part_index": 0,
+    "value": {"thoughtSignature": "sig-thought"}
+  },
+  {"event": "part_finished", "index": 0},
+  {"event": "part_started", "index": 1, "kind": "text"},
+  {"event": "text_delta", "index": 1, "text": "Answer"},
+  {"event": "part_finished", "index": 1},
+  {"event": "tool_call_started", "index": 2, "id": "fc_0", "name": "lookup"},
+  {"event": "tool_call_delta", "index": 2, "arguments": "{\"q\":\"x\"}"},
+  {
+    "event": "native",
+    "part_index": 2,
+    "value": {"thoughtSignature": "sig-fixture"}
+  },
+  {"event": "part_finished", "index": 2},
+  {
+    "event": "usage",
+    "input_tokens": 80,
+    "output_tokens": 14,
+    "extensions": {
+      "totalTokenCount": 94,
+      "cachedContentTokenCount": 48,
+      "thoughtsTokenCount": 10
+    }
+  },
+  {"event": "finished", "stop": "tool_use"}
+]

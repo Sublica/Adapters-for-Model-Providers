@@ -28,6 +28,13 @@ All notable changes to `a4mp` are recorded here. Versions follow
   caller-driven, single-flight refresh. Snapshot reads are local and never
   start or await discovery, so cold start cannot block on a provider;
   readers keep the previous snapshot while a refresh is in flight.
+- Golden streaming codec fixtures (`tests/codec_golden.rs` and
+  `tests/fixtures/codec_golden/`) for OpenAI Chat Completions, Anthropic
+  Messages, Gemini generateContent and DeepSeek's OpenAI-compatible
+  surface. The suite pins reasoning/thinking deltas and signatures,
+  prompt-cache breakpoints and accounting (`cached_tokens`,
+  `cache_read_input_tokens`, `prompt_cache_hit_tokens`,
+  `cachedContentTokenCount`) and provider-native usage extensions.
 
 ### Changed
 
@@ -35,6 +42,12 @@ All notable changes to `a4mp` are recorded here. Versions follow
   `retry_after_ms` fields. Callers that construct the variant literally
   must set them (`None` when synthesizing an error); pattern matches can
   keep using `..`.
+
+### Fixed
+
+- Anthropic Messages request decoding now reports `cache_control` and
+  other per-block hints on top-level `system` text blocks as
+  dialect-bound losses instead of dropping them without a report.
 
 ## [0.4.0] - 2026-11-07
 

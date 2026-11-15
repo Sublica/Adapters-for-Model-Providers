@@ -1,0 +1,25 @@
+[
+  {"event": "part_started", "index": 0, "kind": "reasoning"},
+  {"event": "reasoning_delta", "index": 0, "text": "Let me "},
+  {"event": "reasoning_delta", "index": 0, "text": "check."},
+  {"event": "part_started", "index": 1, "kind": "text"},
+  {"event": "text_delta", "index": 1, "text": "The answer"},
+  {"event": "text_delta", "index": 1, "text": " is 42."},
+  {"event": "part_finished", "index": 0},
+  {"event": "part_finished", "index": 1},
+  {"event": "finished", "stop": "complete"},
+  {
+    "event": "usage",
+    "input_tokens": 120,
+    "output_tokens": 35,
+    "extensions": {
+      "prompt_tokens_details": {"cached_tokens": 64, "audio_tokens": 0},
+      "completion_tokens_details": {
+        "reasoning_tokens": 20,
+        "audio_tokens": 0,
+        "accepted_prediction_tokens": 0,
+        "rejected_prediction_tokens": 0
+      }
+    }
+  }
+]

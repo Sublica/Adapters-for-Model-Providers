@@ -1,0 +1,8 @@
+data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"thought":true,"text":"Plan "}]}}]}
+
+data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"thought":true,"text":"the cache.","thoughtSignature":"sig-thought"}]}}]}
+
+data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Answer"}]}}]}
+
+data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}},"thoughtSignature":"sig-fixture"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":14,"totalTokenCount":94,"cachedContentTokenCount":48,"thoughtsTokenCount":10},"modelVersion":"gemini-test-1"}
+
