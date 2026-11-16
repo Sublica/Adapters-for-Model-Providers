@@ -20,9 +20,9 @@ pub struct SseEvent {
 }
 
 /// A single SSE frame is capped at 8 MiB: frames carry one JSON event
-/// apiece and are kilobytes in practice, so an unterminated line or
-/// separator-free blob beyond this is a peer pathological enough to cut
-/// off rather than keep buffering.
+/// apiece and are kilobytes in practice, so a complete frame, an
+/// unterminated line, or a separator-free blob beyond this is a peer
+/// pathological enough to cut off rather than keep buffering.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 /// Incremental byte→frame decoder. Frames may split across arbitrary
@@ -45,11 +45,13 @@ impl SseDecoder {
     /// Feed bytes; returns every complete frame now decodable.
     ///
     /// Complete frames are drained before the cap is applied, so one large
-    /// transport chunk carrying many small frames decodes normally. Only a
-    /// residual *unterminated* frame above the cap is refused — an
-    /// unbounded line or separator-less blob from a broken peer. That
-    /// failure happens after dispatch, so it is `Error::UpstreamProtocol`
-    /// (retry-unsafe): the provider may already have billed the stream.
+    /// transport chunk carrying many small frames decodes normally. The cap
+    /// binds an individual event, and both of these are refused: a *complete*
+    /// frame above the cap (checked before parsing) and a residual
+    /// *unterminated* frame above the cap — an unbounded line or
+    /// separator-less blob from a broken peer. Both failures happen after
+    /// dispatch, so they are `Error::UpstreamProtocol` (retry-unsafe): the
+    /// provider may already have billed the stream.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, Error> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -61,6 +63,18 @@ impl SseDecoder {
         loop {
             match find_frame_end(&self.buf, resume) {
                 (Some((frame_end, next_frame)), _) => {
+                    // The cap binds an individual event, not the transport
+                    // chunk: a chunk above the cap made of small frames is
+                    // valid, while one complete event above it is refused
+                    // like a residual unterminated frame. Checking before
+                    // parsing keeps a pathological peer from forcing a
+                    // multi-megabyte `String` allocation either way.
+                    if frame_end - consumed > MAX_FRAME {
+                        return Err(Error::UpstreamProtocol(format!(
+                            "SSE frame exceeds {} MiB cap",
+                            MAX_FRAME / (1024 * 1024)
+                        )));
+                    }
                     if let Some(ev) = parse_frame(&self.buf[consumed..frame_end]) {
                         out.push(ev);
                     }

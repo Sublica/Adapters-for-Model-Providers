@@ -401,3 +401,21 @@ fn sse_decoder_bounds_residual_frame_memory_after_draining_frames() {
     assert_eq!(dec.feed(b"\n").unwrap().pop().unwrap().data, "b");
     assert_eq!(dec.feed(b"data: c\n\n").unwrap().pop().unwrap().data, "c");
 }
+
+#[test]
+fn sse_decoder_refuses_one_complete_event_above_the_cap() {
+    let mut dec = SseDecoder::new();
+    // A *complete* event above the cap is as pathological as an
+    // unterminated blob: refuse it before parsing instead of allocating a
+    // multi-megabyte frame string.
+    let mut frame = b"data: ".to_vec();
+    frame.resize(frame.len() + 9 * 1024 * 1024, b'x');
+    frame.extend_from_slice(b"\n\n");
+    match dec.feed(&frame) {
+        Err(e @ Error::UpstreamProtocol(_)) => {
+            assert!(e.to_string().contains("cap"), "{e}");
+            assert_eq!(e.retry_safety(), RetrySafety::Unsafe);
+        }
+        other => panic!("expected UpstreamProtocol error, got {other:?}"),
+    }
+}
