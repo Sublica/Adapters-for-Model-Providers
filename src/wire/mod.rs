@@ -20,7 +20,7 @@ mod responses_in;
 use serde_json::{Map, Value};
 
 use crate::api::*;
-use crate::transport::SseEvent;
+use crate::transport::{SseEvent, normalize_stream};
 
 pub use anthropic_in::AnthropicStreamEncoder;
 pub use openai_in::OpenAiStreamEncoder;
@@ -177,7 +177,11 @@ impl WireBridge {
     ) -> Result<BridgeEventStream, Error> {
         let (request, report) = decode_chat_request(self.dialect, body)?;
         let model = request.model.clone();
-        let inner = self.adapter.chat_stream(request, ctrl).await?;
+        // Normalize at the bridge boundary: a custom adapter whose
+        // stream ends without a terminal event must reach the dialect
+        // encoder as `Interrupted`, never as silence that `finish()`
+        // would turn into a successful terminator.
+        let inner = normalize_stream(self.adapter.chat_stream(request, ctrl).await?);
         // One encoder owns both the preamble and the rest of the stream.
         // Encoders such as Responses generate a response id in `new()`, so
         // two instances would announce one id and complete another.

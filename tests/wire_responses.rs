@@ -693,3 +693,68 @@ async fn bridge_stream_reuses_one_responses_encoder() {
         Some("response.completed")
     );
 }
+
+#[tokio::test]
+async fn bridge_marks_an_abrupt_adapter_eof_as_failed_not_completed() {
+    use std::sync::Arc;
+
+    use futures_util::StreamExt;
+
+    // A custom adapter whose stream ends without a terminal event:
+    // the bridge normalizes it, so the dialect encoder sees
+    // `Interrupted` and emits `response.failed` — never
+    // `response.completed` for truncated output.
+    struct AbruptAdapter(ServiceTarget);
+
+    #[async_trait::async_trait]
+    impl Adapter for AbruptAdapter {
+        fn target(&self) -> &ServiceTarget {
+            &self.0
+        }
+
+        async fn chat_stream(
+            &self,
+            _req: ChatRequest,
+            _ctrl: &RequestControl,
+        ) -> Result<DynStream<'static, StreamEvent>, Error> {
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::PartStarted {
+                    index: 0,
+                    kind: PartKind::Text,
+                }),
+                Ok(StreamEvent::TextDelta {
+                    index: 0,
+                    text: "partial".into(),
+                }),
+            ])))
+        }
+    }
+
+    let target = ServiceTarget::new(
+        "test-provider",
+        Protocol::OpenAiResponses,
+        url::Url::parse("https://example.test").unwrap(),
+    );
+    let bridge = WireBridge::new(
+        Arc::new(AbruptAdapter(target)),
+        WireDialect::OpenAiResponses,
+    );
+    let body = br#"{"model":"gpt-x","input":"hi","stream":true}"#;
+    let mut stream = bridge
+        .chat_stream(body, &RequestControl::default())
+        .await
+        .unwrap();
+    let mut names = Vec::new();
+    while let Some(frame) = stream.next().await {
+        names.push(frame.unwrap().event.unwrap_or_default());
+    }
+
+    assert!(
+        names.iter().any(|e| e == "response.failed"),
+        "expected response.failed in {names:?}"
+    );
+    assert!(
+        !names.iter().any(|e| e == "response.completed"),
+        "abrupt EOF must not announce response.completed: {names:?}"
+    );
+}

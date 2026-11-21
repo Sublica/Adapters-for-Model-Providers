@@ -275,6 +275,13 @@ fn capability_matrix_exposes_each_protocols_native_surface() {
     let m = ollama.capabilities();
     assert!(m.input_modalities.contains(&Modality::Image));
     assert_eq!(m.thinking.control_parameter.as_deref(), Some("think"));
+
+    // The Cohere chat encoder rejects media and has no typed top-k:
+    // the matrix must not advertise either.
+    let (cohere, _) = bind("cohere", Protocol::Other("cohere".into()), &no_vars());
+    let m = cohere.capabilities();
+    assert!(!m.input_modalities.contains(&Modality::Image));
+    assert_eq!(m.parameter("k"), Some(ParameterSurface::Extension));
 }
 
 #[tokio::test]

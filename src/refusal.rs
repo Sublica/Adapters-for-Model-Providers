@@ -693,10 +693,19 @@ pub(crate) fn classify_provider_failure(
         }
     }
     let classes: Vec<FailureClass> = candidates.iter().filter_map(|c| classify_code(c)).collect();
+    // Definitive structured classes win first; a definitive HTTP status
+    // (401/402) still beats a transient body class like
+    // `service_unavailable`, which otherwise masks an auth or payment
+    // refusal as failover-eligible.
     let mut failure_class = classes
         .iter()
         .copied()
         .find(|c| !c.is_retryable())
+        .or_else(|| {
+            status
+                .and_then(classify_status)
+                .filter(|c| !c.is_retryable())
+        })
         .or_else(|| classes.first().copied())
         .or_else(|| status.and_then(classify_status))
         .or_else(|| classify_refusal(&text).map(|(class, _)| class));

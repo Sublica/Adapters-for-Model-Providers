@@ -1077,6 +1077,10 @@ struct ProcessSession {
     by_wire: BTreeMap<u32, u32>,
     /// Canonical index → kind for currently open parts.
     open: BTreeMap<u32, PartKind>,
+    /// Canonical index → accumulated argument text for open tool calls.
+    /// Closing a call validates the text as complete JSON: a call that
+    /// never formed valid arguments is truncated, not finished.
+    tool_args: BTreeMap<u32, String>,
     /// The protocol emitted its own terminal event (`Finished` or
     /// `Interrupted`): open parts close out normally at EOF.
     terminated: bool,
@@ -1107,6 +1111,7 @@ impl ProcessSession {
             slots: BTreeMap::new(),
             by_wire: BTreeMap::new(),
             open: BTreeMap::new(),
+            tool_args: BTreeMap::new(),
             terminated: false,
             next_index: 0,
             tail: Vec::new(),
@@ -1259,8 +1264,21 @@ impl ProcessSession {
             }
             StreamEvent::PartFinished { index } => match self.by_wire.remove(&index) {
                 Some(canon) => {
-                    self.open.remove(&canon);
+                    let kind = self.open.remove(&canon);
                     self.slots.retain(|_, c| *c != canon);
+                    if kind == Some(PartKind::ToolCall) && !self.tool_args_valid(canon) {
+                        // A call closed with unparseable arguments is
+                        // truncated: the part stays uncompleted and the
+                        // turn reports Interrupted.
+                        self.tool_args.remove(&canon);
+                        self.terminated = true;
+                        self.pending.push_back(StreamEvent::Interrupted {
+                            cause: InterruptCause::TruncatedFrame,
+                            incomplete_tool_calls: true,
+                        });
+                        return;
+                    }
+                    self.tool_args.remove(&canon);
                     self.pending
                         .push_back(StreamEvent::PartFinished { index: canon });
                 }
@@ -1301,6 +1319,10 @@ impl ProcessSession {
                         _ => self.alloc(key, index, PartKind::ToolCall),
                     },
                 };
+                self.tool_args
+                    .entry(canon)
+                    .or_default()
+                    .push_str(&arguments);
                 self.pending.push_back(StreamEvent::ToolCallDelta {
                     index: canon,
                     arguments,
@@ -1308,15 +1330,39 @@ impl ProcessSession {
             }
             other => {
                 if other.is_terminal() {
-                    // A protocol terminal ends the turn: close any
-                    // still-open parts first so a `PartFinished` never
-                    // lands after the terminal event. On `Interrupted`
-                    // tool calls stay open — a truncated call is not a
-                    // finished part.
-                    self.close_parts(!matches!(other, StreamEvent::Interrupted { .. }));
+                    let mut terminal = other;
+                    if matches!(terminal, StreamEvent::Finished { .. }) {
+                        // A clean close still must not complete a call
+                        // whose arguments never formed valid JSON:
+                        // `done` after a fragment is truncation, so
+                        // the turn reports `Interrupted` instead.
+                        let mut malformed = false;
+                        for (index, kind) in std::mem::take(&mut self.open) {
+                            if kind == PartKind::ToolCall && !self.tool_args_valid(index) {
+                                malformed = true;
+                            } else {
+                                self.pending.push_back(StreamEvent::PartFinished { index });
+                            }
+                        }
+                        self.by_wire.clear();
+                        self.slots.clear();
+                        self.tool_args.clear();
+                        if malformed {
+                            terminal = StreamEvent::Interrupted {
+                                cause: InterruptCause::TruncatedFrame,
+                                incomplete_tool_calls: true,
+                            };
+                        }
+                    } else {
+                        // `Interrupted` leaves tool calls open — a
+                        // truncated call is not a finished part.
+                        self.close_parts(false);
+                    }
                     self.terminated = true;
+                    self.pending.push_back(terminal);
+                } else {
+                    self.pending.push_back(other);
                 }
-                self.pending.push_back(other);
             }
         }
     }
@@ -1350,6 +1396,17 @@ impl ProcessSession {
         }
         self.by_wire.clear();
         self.slots.clear();
+        self.tool_args.clear();
+    }
+
+    /// Whether the accumulated argument text for `index` parses as
+    /// complete JSON. Absent or empty arguments are a valid empty
+    /// object; anything else that fails to parse is truncation.
+    fn tool_args_valid(&self, index: u32) -> bool {
+        match self.tool_args.get(&index) {
+            None => true,
+            Some(args) => args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok(),
+        }
     }
 
     /// Allocate a fresh canonical index for a new part.
@@ -1383,12 +1440,21 @@ impl ProcessSession {
         }
         if !self.waited {
             self.waited = true;
+            // Output EOF does not prove the process exited: terminate
+            // before reaping so a still-running client cannot linger.
+            let _ = self.process.terminate();
             match self.process.wait() {
                 Ok(code) => {
                     let mut raw = Vec::new();
                     match self.protocol.finish(code, &mut raw) {
                         Ok(()) => {
                             for ev in raw {
+                                // A terminal emitted by the trailing
+                                // frame — or mid-batch here — ends
+                                // delivery; later events are dropped.
+                                if self.terminated {
+                                    break;
+                                }
                                 self.track(ev);
                             }
                         }
@@ -1482,10 +1548,11 @@ impl Stream for ProcessSession {
 }
 
 impl Drop for ProcessSession {
-    /// Dropping a live stream always terminates the client process.
+    /// Dropping a live stream always terminates the client process; a
+    /// process already reaped (`waited`) needs no second termination.
     fn drop(&mut self) {
-        let _ = self.process.terminate();
         if !self.waited {
+            let _ = self.process.terminate();
             self.waited = true;
             let _ = self.process.wait();
         }

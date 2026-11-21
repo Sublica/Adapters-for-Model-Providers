@@ -465,11 +465,50 @@ async fn frames_after_done_do_not_reach_the_stream() {
 
 #[tokio::test]
 async fn finished_tool_call_with_truncated_arguments_errors() {
-    // `done` closes the call, but arguments that never formed valid
-    // JSON are truncation — not a string-valued `ToolCall`.
+    // `done` after an argument fragment is truncation: the stream
+    // reports Interrupted rather than completing the call, and the
+    // buffered path surfaces that interruption as an error.
     let (proc, _h) = ScriptProcess::new(
         vec![
             "{\"type\":\"tool_call\",\"id\":\"call-3\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}\n",
+            "{\"type\":\"done\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Interrupted {
+                incomplete_tool_calls: true,
+                ..
+            }
+        )),
+        "expected Interrupted with incomplete_tool_calls: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Finished { .. })),
+        "a malformed call must not end in Finished: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::PartFinished { .. })),
+        "a malformed call is never marked complete: {events:?}"
+    );
+
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"tool_call\",\"id\":\"call-4\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}\n",
             "{\"type\":\"done\"}\n",
         ],
         0,
@@ -480,10 +519,83 @@ async fn finished_tool_call_with_truncated_arguments_errors() {
         .await
     {
         Err(Error::UpstreamProtocol(m)) => {
-            assert!(m.contains("malformed arguments"), "{m}");
+            assert!(m.contains("interrupted"), "{m}");
+            assert!(m.contains("incomplete"), "{m}");
         }
-        other => panic!("expected a malformed-arguments error, got {other:?}"),
+        other => panic!("expected an interruption error, got {other:?}"),
     }
+}
+
+/// A client whose `finish` hook emits a terminal event followed by
+/// more events: the first terminal must end delivery at EOF too.
+struct SpillingFinishProtocol;
+
+impl ClientProtocol for SpillingFinishProtocol {
+    fn name(&self) -> &str {
+        "finish-spill"
+    }
+
+    fn spec(&self, _model: &str) -> ProcessSpec {
+        ProcessSpec {
+            requirement: String::new(),
+            program: "spill".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        }
+    }
+
+    fn encode(&self, _req: &ChatRequest) -> Result<Vec<bytes::Bytes>, Error> {
+        Ok(Vec::new())
+    }
+
+    fn decode(&self, _chunk: &[u8], out: &mut Vec<StreamEvent>) -> Result<(), Error> {
+        out.push(StreamEvent::Finished { stop: None });
+        Ok(())
+    }
+
+    fn finish(&self, _exit_code: i32, out: &mut Vec<StreamEvent>) -> Result<(), Error> {
+        out.push(StreamEvent::Finished { stop: None });
+        out.push(StreamEvent::TextDelta {
+            index: 0,
+            text: "late".into(),
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn finish_hook_events_after_a_terminal_are_dropped() {
+    // No output at all: EOF runs the finish hook, whose terminal ends
+    // delivery — the delta after it never reaches the stream.
+    let (proc, _h) = ScriptProcess::new(vec![], 0);
+    let (a, _fx) = bind(proc, Arc::new(SpillingFinishProtocol), "finish-spill");
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(events[0], StreamEvent::Finished { .. }));
+}
+
+#[tokio::test]
+async fn trailing_terminal_line_guards_finish_hook_events() {
+    // An unterminated final line still decodes at EOF; once it emits
+    // the terminal, the finish hook's events are dropped too.
+    let (proc, _h) = ScriptProcess::new(vec!["unterminated trailing line"], 0);
+    let (a, _fx) = bind(proc, Arc::new(SpillingFinishProtocol), "finish-spill");
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(events[0], StreamEvent::Finished { .. }));
 }
 
 #[tokio::test]

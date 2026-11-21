@@ -157,6 +157,20 @@ fn openai_quota_code_beats_an_overload_error_type() {
 }
 
 #[test]
+fn openai_401_beats_a_transient_error_type() {
+    // A transient body `type` must not mask the definitive HTTP auth
+    // status: failover cannot fix expired credentials.
+    let error = openai_chat::http_error_with_headers(
+        401,
+        &headers(&[]),
+        &body(json!({
+            "error": {"message": "invalid api key", "type": "service_unavailable"}
+        })),
+    );
+    assert_refusal(&error, FailureClass::AuthExpired, None);
+}
+
+#[test]
 fn openai_429_reset_headers_are_a_retry_after_fallback() {
     let error = openai_chat::http_error_with_headers(
         429,

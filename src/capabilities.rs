@@ -623,7 +623,6 @@ fn cohere() -> CapabilityMatrix {
             "tool_choice",
             "temperature",
             "p",
-            "k",
             "max_tokens",
             "stop_sequences",
             "stream",
@@ -640,14 +639,15 @@ fn cohere() -> CapabilityMatrix {
             "safety_mode",
             "strict_tools",
             "thinking",
+            // The canonical request has no top-k field: `k` reaches the
+            // encoder only through extensions.
+            "k",
         ],
         ParameterSurface::Extension,
     );
-    modalities(
-        &mut m,
-        &[Modality::Text, Modality::Image],
-        &[Modality::Text],
-    );
+    // The Cohere chat encoder rejects media input: advertising Image
+    // would let callers route requests the codec cannot encode.
+    modalities(&mut m, &[Modality::Text], &[Modality::Text]);
     m.thinking = ThinkingCapability {
         streaming_deltas: false,
         opaque_state: false,
