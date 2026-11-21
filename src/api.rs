@@ -188,7 +188,7 @@ impl ModelInfo {
 
 /// Model operation family. Each family keeps its own request/result
 /// contract; nothing is emulated through chat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum OperationKind {
     Chat,

@@ -133,6 +133,11 @@ pub struct CapabilityMatrix {
     pub parameters: BTreeMap<String, ParameterSurface>,
     pub input_modalities: BTreeSet<Modality>,
     pub output_modalities: BTreeSet<Modality>,
+    /// Input modality sets that differ by operation family (a text-only
+    /// chat lane beside an image-capable embed lane). An operation
+    /// absent here accepts `input_modalities`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operation_input_modalities: BTreeMap<OperationKind, BTreeSet<Modality>>,
     pub thinking: ThinkingCapability,
     pub cache: CacheCapability,
     pub tool_calls: ToolCallCapability,
@@ -175,6 +180,15 @@ impl CapabilityMatrix {
     /// Whether the adapter implements this operation family.
     pub fn supports_operation(&self, operation: OperationKind) -> bool {
         self.operations.contains(&operation)
+    }
+
+    /// The input modalities `operation` accepts: its own declared set
+    /// when it differs from the adapter-wide default, else
+    /// `input_modalities`.
+    pub fn input_modalities_for(&self, operation: OperationKind) -> &BTreeSet<Modality> {
+        self.operation_input_modalities
+            .get(&operation)
+            .unwrap_or(&self.input_modalities)
     }
 
     /// Look up an extension slot by key.
@@ -229,6 +243,7 @@ fn empty(protocol: &Protocol) -> CapabilityMatrix {
         parameters: BTreeMap::new(),
         input_modalities: BTreeSet::new(),
         output_modalities: BTreeSet::new(),
+        operation_input_modalities: BTreeMap::new(),
         thinking: ThinkingCapability::default(),
         cache: CacheCapability::default(),
         tool_calls: ToolCallCapability {
@@ -645,9 +660,14 @@ fn cohere() -> CapabilityMatrix {
         ],
         ParameterSurface::Extension,
     );
-    // The Cohere chat encoder rejects media input: advertising Image
-    // would let callers route requests the codec cannot encode.
+    // The Cohere chat encoder rejects media input, but the embed lane
+    // encodes images to /v2/embed: advertise the wider input set per
+    // operation rather than adapter-wide.
     modalities(&mut m, &[Modality::Text], &[Modality::Text]);
+    m.operation_input_modalities.insert(
+        OperationKind::Embed,
+        [Modality::Text, Modality::Image].into(),
+    );
     m.thinking = ThinkingCapability {
         streaming_deltas: false,
         opaque_state: false,

@@ -34,10 +34,11 @@ pub fn normalize_stream(inner: DynStream<'static, StreamEvent>) -> DynStream<'st
 
 /// The stream behind [`normalize_stream`].
 pub struct NormalizedStream {
-    /// `None` once the upstream is released — the first terminal event
-    /// or error ends delivery and drops the inner stream (and any
-    /// connection it holds) instead of polling it for more items.
-    inner: Option<DynStream<'static, StreamEvent>>,
+    /// Held, not dropped, after `done`: releasing the upstream inside
+    /// `poll_next` would run its `Drop` — and any reaping it performs —
+    /// on the executor before the terminal event is delivered. The
+    /// inner stream ends when the wrapper is dropped.
+    inner: DynStream<'static, StreamEvent>,
     /// Tool-call parts opened but not yet `PartFinished`.
     open_tool_calls: BTreeSet<u32>,
     terminal_seen: bool,
@@ -47,7 +48,7 @@ pub struct NormalizedStream {
 impl NormalizedStream {
     pub fn new(inner: DynStream<'static, StreamEvent>) -> Self {
         Self {
-            inner: Some(inner),
+            inner,
             open_tool_calls: BTreeSet::new(),
             terminal_seen: false,
             done: false,
@@ -62,20 +63,19 @@ impl Stream for NormalizedStream {
         if self.done {
             return Poll::Ready(None);
         }
-        let polled = match self.inner.as_mut() {
-            Some(inner) => inner.as_mut().poll_next(cx),
-            None => Poll::Ready(None),
-        };
-        match polled {
+        match self.inner.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Err(e))) => {
                 self.done = true;
-                self.inner = None;
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(Some(Ok(event))) => {
                 match &event {
-                    StreamEvent::ToolCallStarted { index, .. } => {
+                    StreamEvent::ToolCallStarted { index, .. }
+                    | StreamEvent::ToolCallDelta { index, .. } => {
+                        // A bare delta implies an open call: external
+                        // client protocols can emit argument deltas
+                        // without a start event.
                         self.open_tool_calls.insert(*index);
                     }
                     StreamEvent::PartFinished { index } => {
@@ -84,10 +84,9 @@ impl Stream for NormalizedStream {
                     StreamEvent::Finished { .. } | StreamEvent::Interrupted { .. } => {
                         self.terminal_seen = true;
                         // The first terminal event ends the stream:
-                        // nothing after it is delivered, and the
-                        // upstream is released rather than polled again.
+                        // nothing after it is delivered and the
+                        // upstream is never polled again.
                         self.done = true;
-                        self.inner = None;
                     }
                     _ => {}
                 }
@@ -95,7 +94,6 @@ impl Stream for NormalizedStream {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                self.inner = None;
                 if self.terminal_seen {
                     return Poll::Ready(None);
                 }
@@ -156,6 +154,31 @@ mod tests {
             1,
             "upstream was polled after the terminal event"
         );
+    }
+
+    #[test]
+    fn a_bare_tool_call_delta_counts_as_an_open_call() {
+        // External client protocols can emit argument deltas with no
+        // start event; an abrupt EOF still reports the call incomplete.
+        let inner = stream::iter(vec![Ok(StreamEvent::ToolCallDelta {
+            index: 2,
+            arguments: "{\"q\":".into(),
+        })]);
+        let mut normalized = NormalizedStream::new(Box::pin(inner));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut normalized).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(StreamEvent::ToolCallDelta { .. })))
+        ));
+        match Pin::new(&mut normalized).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(StreamEvent::Interrupted {
+                cause: InterruptCause::UnexpectedEof,
+                incomplete_tool_calls: true,
+            }))) => {}
+            other => panic!("expected Interrupted with incomplete calls: {other:?}"),
+        }
     }
 
     #[test]

@@ -999,8 +999,10 @@ async fn end_of_stream_waits_and_closes_parts() {
             .iter()
             .any(|e| matches!(e, StreamEvent::PartFinished { index: 0 }))
     );
+    // A natural completion collects the exit status without forced
+    // shutdown: terminating first would overwrite it with a signal code.
     assert!(*h.waits.lock().unwrap() >= 1);
-    assert!(*h.terminates.lock().unwrap() >= 1);
+    assert_eq!(*h.terminates.lock().unwrap(), 0);
 }
 
 // ---------------------------------------------------------------------------

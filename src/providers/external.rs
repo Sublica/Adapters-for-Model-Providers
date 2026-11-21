@@ -1440,9 +1440,10 @@ impl ProcessSession {
         }
         if !self.waited {
             self.waited = true;
-            // Output EOF does not prove the process exited: terminate
-            // before reaping so a still-running client cannot linger.
-            let _ = self.process.terminate();
+            // Collect the natural exit status: terminating first
+            // would overwrite it with a signal code, and the
+            // protocol's finish hook needs the real code. Forced
+            // shutdown is reserved for cancellation and abandonment.
             match self.process.wait() {
                 Ok(code) => {
                     let mut raw = Vec::new();
