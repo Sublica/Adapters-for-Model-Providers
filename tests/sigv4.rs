@@ -150,7 +150,7 @@ fn vanilla_query_order_key_case_matches_the_reference() {
         &keys,
         &[
             ("access_key_id", &keys.access_id),
-            ("r", "r1"),
+            ("region", "us-east-1"),
             ("service", "service"),
         ],
     );
@@ -267,7 +267,7 @@ fn query_sorting_and_encoding_are_canonical() {
     let keys = Keys::mint();
     let fixture = cloud(
         &keys,
-        &[("access_key_id", &keys.access_id), ("r", "r1")],
+        &[("access_key_id", &keys.access_id), ("region", "us-east-1")],
     );
     let target = target(Some("us-east-1"), "https://example.amazonaws.com/");
     let signer = SigV4::new("service");
@@ -352,7 +352,7 @@ fn missing_material_names_the_key() {
     }
 
     // access_key_id is required.
-    let fixture = cloud(&keys, &[("r", "r1")]);
+    let fixture = cloud(&keys, &[("region", "us-east-1")]);
     match signer.sign(&mut req, &fixture, &tgt, now()) {
         Err(Error::Credential(m)) => assert!(m.contains("access_key_id"), "{m}"),
         other => panic!("expected credential error, got {other:?}"),
@@ -387,7 +387,7 @@ fn signing_is_deterministic_and_idempotent() {
         &keys,
         &[
             ("access_key_id", &keys.access_id),
-            ("r", "r1"),
+            ("region", "us-east-1"),
             ("session_token", &keys.session),
         ],
     );
@@ -420,7 +420,7 @@ fn is_cloud_and_sign_now() {
     let keys = Keys::mint();
     let fixture = cloud(
         &keys,
-        &[("access_key_id", &keys.access_id), ("r", "r1")],
+        &[("access_key_id", &keys.access_id), ("region", "us-east-1")],
     );
     assert!(is_cloud(&fixture));
     assert!(!is_cloud(&Credential::None));
