@@ -32,7 +32,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::api::*;
 use crate::auth::{AuthKind, Credential, CredentialResolver, CredentialScope};
-use crate::effects::{EffectHost, Process, ProcessSpec, ResourceRef};
+use crate::effects::{EffectHost, Process, ProcessSpec, ProcessTerminator, ResourceRef};
 use crate::transport::Transport;
 
 /// Bytes of diagnostic process output the session retains for error
@@ -1071,8 +1071,9 @@ fn kind_code(kind: PartKind) -> u8 {
 
 /// The client process behind a shared lock. `Process::wait` is a
 /// blocking host call, so exit collection runs on a detached thread;
-/// sharing the process keeps the session able to terminate and reap
-/// the child while that wait is still in flight.
+/// forced shutdown goes through the [`ProcessTerminator`] handle
+/// instead of this lock, so a still-running child cannot pin the
+/// `wait` that is already in flight.
 type SharedProcess = Arc<std::sync::Mutex<Box<dyn Process>>>;
 
 /// A `Process::wait` running on a detached thread: the channel
@@ -1083,8 +1084,26 @@ struct ExitWait {
     waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
 }
 
+/// Spawn the detached exit wait on a thread of its own (not the
+/// shared cleanup worker): whether it started decides if a status
+/// can be collected at all, so the spawn result is reported back.
+fn spawn_exit_wait(job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::EXIT_SPAWN_DISABLED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("exit wait spawn refused by test"));
+    }
+    std::thread::Builder::new()
+        .name("a4mp-process-exit".into())
+        .spawn(job)
+        .map(|_| ())
+}
+
 struct ProcessSession {
     process: Option<SharedProcess>,
+    /// Signals the child without the lock a detached `wait` holds —
+    /// the only way to stop a child whose exit status is still being
+    /// collected.
+    terminator: Option<Arc<dyn ProcessTerminator>>,
     protocol: Arc<dyn ClientProtocol>,
     framing: ClientFraming,
     cancel: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -1133,9 +1152,11 @@ impl ProcessSession {
         protocol: Arc<dyn ClientProtocol>,
         cancel: CancellationToken,
     ) -> Self {
+        let terminator = process.terminator();
         Self {
             framing: protocol.framing(),
             process: Some(Arc::new(std::sync::Mutex::new(process))),
+            terminator: Some(terminator),
             protocol,
             cancel: Box::pin(cancel.cancelled_owned()),
             framer: LineFramer::new(),
@@ -1159,9 +1180,11 @@ impl ProcessSession {
     }
 
     /// Terminate and reap the process, tolerating repeated calls.
-    /// `terminate` runs here — the prompt part of forced shutdown —
-    /// while the potentially-blocking `wait` collects on a detached
-    /// thread so a slow child cannot stall the caller.
+    /// Termination goes through the [`ProcessTerminator`] handle —
+    /// the prompt part of forced shutdown, which never needs the lock
+    /// a detached `wait` holds — while the potentially-blocking `wait`
+    /// collects off the caller's thread so a slow child cannot stall
+    /// the caller.
     fn abort(&mut self) {
         let Some(process) = self.process.take() else {
             self.waited = true;
@@ -1173,39 +1196,33 @@ impl ProcessSession {
             // handle finishes any leftover cleanup.
             return;
         }
+        // The handle is safe to call while the exit worker's `wait`
+        // is blocked, and terminating releases that `wait` so the
+        // worker reaps the child — exactly once.
+        if let Some(terminator) = self.terminator.take() {
+            let _ = terminator.terminate();
+        }
         if self.exit.take().is_some() {
-            // An exit wait in flight holds the child's lock: locking
-            // it here could stall behind a `wait` that has not
-            // returned, so forced shutdown joins it detached.
-            Self::spawn_reaper(process, true);
+            // The in-flight wait collects the child's status when it
+            // resolves; that `wait` is the single reap.
             return;
         }
-        {
-            let mut process = process.lock().expect("process lock poisoned");
-            let _ = process.terminate();
-        }
-        Self::spawn_reaper(process, false);
+        // No exit wait is in flight: `wait` collects on the detached
+        // cleanup worker so a slow reap cannot stall the caller.
+        Self::spawn_reaper(process);
     }
 
-    /// `lock` → `terminate` (when forced) → `wait`.
-    fn reap(process: &SharedProcess, terminate: bool) {
-        let mut process = process.lock().expect("process lock poisoned");
-        if terminate {
-            let _ = process.terminate();
-        }
-        let _ = process.wait();
+    /// `lock` → `wait`; termination was already signalled through the
+    /// session's handle, so this is the child's only reap.
+    fn reap(process: &SharedProcess) {
+        let _ = process.lock().expect("process lock poisoned").wait();
     }
 
-    /// Reap on a detached thread; if the thread cannot be spawned the
-    /// reap still runs rather than leaving the child unchecked.
-    fn spawn_reaper(process: SharedProcess, terminate: bool) {
-        let detached = process.clone();
-        if std::thread::Builder::new()
-            .spawn(move || Self::reap(&detached, terminate))
-            .is_err()
-        {
-            Self::reap(&process, terminate);
-        }
+    /// Reap on the shared detached worker. If no worker can start the
+    /// job waits parked for the next one — the blocking `wait` never
+    /// runs on the caller's thread.
+    fn spawn_reaper(process: SharedProcess) {
+        crate::detached::run_detached(move || Self::reap(&process));
     }
 
     fn push_tail(&mut self, chunk: &[u8]) {
@@ -1541,22 +1558,33 @@ impl ProcessSession {
         let waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
             Arc::new(std::sync::Mutex::new(None));
         let wake_on_exit = waker.clone();
-        if std::thread::Builder::new()
-            .name("a4mp-process-exit".into())
-            .spawn(move || {
-                let code = process.lock().expect("process lock poisoned").wait();
-                let _ = tx.send(code);
-                if let Some(waker) = wake_on_exit.lock().expect("exit waker poisoned").take() {
-                    waker.wake();
-                }
-            })
-            .is_ok()
-        {
-            self.exit = Some(ExitWait { status, waker });
+        match spawn_exit_wait(move || {
+            let code = process.lock().expect("process lock poisoned").wait();
+            let _ = tx.send(code);
+            if let Some(waker) = wake_on_exit.lock().expect("exit waker poisoned").take() {
+                waker.wake();
+            }
+        }) {
+            Ok(()) => self.exit = Some(ExitWait { status, waker }),
+            Err(e) => self.exit_wait_failed(e),
         }
-        // If the thread could not be spawned the sender was dropped
-        // without a status; leaving `exit` unset ends the stream
-        // below as if the child had vanished.
+    }
+
+    /// The exit worker could not start, so the exit status can never
+    /// be collected: releasing the held terminal would report the
+    /// child as successful unchecked. Surface the failure, suppress
+    /// the deferred terminal, and terminate the still-living child.
+    fn exit_wait_failed(&mut self, e: std::io::Error) {
+        self.abort();
+        let error = self.with_tail(Error::provider(
+            None,
+            Some("exit-unavailable".into()),
+            format!("external client exit status could not be collected: {e}"),
+            RetrySafety::Unsafe,
+            None,
+            None,
+        ));
+        self.complete_exit(Err(error));
     }
 
     /// The detached exit wait resolved: run the finish hook, close
@@ -1719,29 +1747,10 @@ impl Stream for ProcessSession {
 }
 
 impl Drop for ProcessSession {
-    /// Dropping a live stream always terminates the client process. A
-    /// child whose exit status already resolved (`exited`) was reaped
-    /// by the detached wait. Otherwise `terminate` runs here — the
-    /// prompt part — and the blocking `wait` collects on a detached
-    /// thread so teardown cannot stall behind a still-running child.
+    /// Dropping a live stream always terminates the client process —
+    /// the same forced-shutdown path as `abort`.
     fn drop(&mut self) {
-        if self.exited {
-            return;
-        }
-        let Some(process) = self.process.take() else {
-            return;
-        };
-        self.waited = true;
-        if self.exit.take().is_some() {
-            // An exit wait holds the child's lock; join it detached.
-            Self::spawn_reaper(process, true);
-        } else {
-            {
-                let mut process = process.lock().expect("process lock poisoned");
-                let _ = process.terminate();
-            }
-            Self::spawn_reaper(process, false);
-        }
+        self.abort();
     }
 }
 
@@ -1869,4 +1878,137 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Result<Output
         usage,
         extensions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use futures_core::Stream;
+
+    use super::*;
+
+    /// One-shot refusal of the next exit-worker spawn: the first
+    /// attempt reports failure, then the flag clears so the suite is
+    /// undisturbed.
+    pub(super) static EXIT_SPAWN_DISABLED: AtomicBool = AtomicBool::new(false);
+
+    /// Shared counters for the stub process lifecycle.
+    #[derive(Default)]
+    struct StubHandle {
+        terminates: Mutex<u32>,
+        waits: Mutex<u32>,
+    }
+
+    /// The stub's stop signal; releasing the blocked `wait` is not
+    /// needed here (the stub's `wait` returns immediately).
+    struct StubTerminator {
+        handle: Arc<StubHandle>,
+    }
+
+    impl ProcessTerminator for StubTerminator {
+        fn terminate(&self) -> Result<(), Error> {
+            *self.handle.terminates.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    /// A stub `Process`: scripted output chunks then EOF, a scripted
+    /// exit code, and lifecycle counters.
+    struct StubProcess {
+        handle: Arc<StubHandle>,
+        chunks: VecDeque<bytes::Bytes>,
+        exit: i32,
+    }
+
+    /// The resumable per-poll output view.
+    struct StubOut<'a>(&'a mut StubProcess);
+
+    impl Stream for StubOut<'_> {
+        type Item = Result<bytes::Bytes, Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.chunks.pop_front().map(Ok))
+        }
+    }
+
+    impl Process for StubProcess {
+        fn output(&mut self) -> DynStream<'_, bytes::Bytes> {
+            Box::pin(StubOut(self))
+        }
+
+        fn send_input(&mut self, _data: bytes::Bytes) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn terminator(&self) -> Arc<dyn ProcessTerminator> {
+            Arc::new(StubTerminator {
+                handle: self.handle.clone(),
+            })
+        }
+
+        fn wait(&mut self) -> Result<i32, Error> {
+            *self.handle.waits.lock().unwrap() += 1;
+            Ok(self.exit)
+        }
+    }
+
+    /// Bounded spin for a detached cleanup job to land.
+    fn await_job(pred: impl Fn() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pred() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn exit_worker_spawn_failure_errors_instead_of_releasing_the_terminal() {
+        // The trailing `done` decodes at EOF and queues `Finished`,
+        // held for the exit status. When the exit worker cannot
+        // start, that status can never be collected — the stream must
+        // end on the failure, not on the unchecked `Finished`, and
+        // the still-living child is cleaned up.
+        let process = StubProcess {
+            handle: Arc::new(StubHandle::default()),
+            chunks: VecDeque::from(vec![bytes::Bytes::from_static(b"{\"type\":\"done\"}")]),
+            exit: 0,
+        };
+        let handle = process.handle.clone();
+        let mut session = ProcessSession::new(
+            Box::new(process),
+            Arc::new(JsonLinesProtocol::new("stub", "", "stub")),
+            CancellationToken::new(),
+        );
+        EXIT_SPAWN_DISABLED.store(true, Ordering::SeqCst);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // The `done` object's unclaimed fields still deliver.
+        assert!(matches!(
+            Pin::new(&mut session).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(StreamEvent::Native { .. })))
+        ));
+        match Pin::new(&mut session).poll_next(&mut cx) {
+            Poll::Ready(Some(Err(Error::Provider {
+                code: Some(code), ..
+            }))) => assert_eq!(code, "exit-unavailable"),
+            other => panic!("expected the spawn failure as a terminal error: {other:?}"),
+        }
+        assert!(matches!(
+            Pin::new(&mut session).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        // Cleanup ran: the child was terminated promptly and its
+        // single reap was dispatched off the poll path.
+        assert_eq!(*handle.terminates.lock().unwrap(), 1);
+        await_job(
+            || *handle.waits.lock().unwrap() == 1,
+            "the child was never reaped after the spawn failure",
+        );
+    }
 }

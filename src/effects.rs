@@ -5,6 +5,7 @@
 //! login state directly — every effect crosses this port explicitly.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::api::{DynStream, Error, RequestControl};
@@ -74,10 +75,31 @@ pub trait Process: Send {
     /// Write bytes to the process stdin. There is no explicit
     /// close-input signal — drop/termination ends input.
     fn send_input(&mut self, data: bytes::Bytes) -> Result<(), Error>;
-    /// Ask the process to exit; `wait` reports the final status.
-    fn terminate(&mut self) -> Result<(), Error>;
+    /// A handle able to terminate this child while [`Process::wait`]
+    /// is blocked on another thread.
+    ///
+    /// `output`, `send_input` and `wait` all take `&mut self`, so the
+    /// process object can sit behind a single lock — but a blocking
+    /// `wait` then pins every other `&mut` call with it. Forced
+    /// shutdown (cancellation, abandonment) therefore goes through
+    /// this handle instead of the process object, so a still-running
+    /// child cannot survive behind its own exit wait.
+    fn terminator(&self) -> Arc<dyn ProcessTerminator>;
     /// Wait for exit and report the exit status.
     fn wait(&mut self) -> Result<i32, Error>;
+}
+
+/// A child-termination signal safe to send while [`Process::wait`] is
+/// blocked on another thread.
+///
+/// The handle must be safe to call concurrently with `wait`,
+/// idempotent, and a no-op once the child has exited. Terminating
+/// must release the blocked `wait` — the way a kill resolves
+/// `waitpid` — so the child is reaped exactly once by the wait that
+/// is already in flight.
+pub trait ProcessTerminator: Send + Sync {
+    /// Ask the child to exit; `wait` reports the final status.
+    fn terminate(&self) -> Result<(), Error>;
 }
 
 /// Host-implemented local effects. Implemented by the application

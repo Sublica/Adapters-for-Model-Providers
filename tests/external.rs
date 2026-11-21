@@ -37,6 +37,30 @@ struct ProcHandle {
     waits: Mutex<u32>,
 }
 
+/// A shared "still running" latch for a gated `wait`: `wait` blocks
+/// until the latch opens — released by the test (natural exit) or by
+/// the terminator (a killed child resolving its blocked wait, the way
+/// a kill resolves `waitpid`).
+#[derive(Default)]
+struct WaitLatch {
+    open: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl WaitLatch {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.ready.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.ready.notify_all();
+    }
+}
+
 /// A stub `Process`: scripted output chunks (a chunk may split a JSON
 /// line mid-line), optional stall (output pends forever once drained),
 /// a scripted exit code, recorded stdin frames and lifecycle counts.
@@ -46,9 +70,9 @@ struct ScriptProcess {
     /// When drained, yield `Pending` forever instead of `None`.
     stall: bool,
     exit: i32,
-    /// When set, `wait` blocks until a release token arrives — the
-    /// "pipes closed, child still running" shape.
-    wait_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// When set, `wait` blocks until the latch opens — the "pipes
+    /// closed, child still running" shape.
+    wait_gate: Option<Arc<WaitLatch>>,
 }
 
 impl ScriptProcess {
@@ -74,11 +98,12 @@ impl ScriptProcess {
         self
     }
 
-    /// `wait` blocks until the test releases the gate — a child whose
-    /// pipes closed while it keeps running.
-    fn gated_wait(mut self, gate: std::sync::mpsc::Receiver<()>) -> Self {
-        self.wait_gate = Some(gate);
-        self
+    /// `wait` blocks until the returned latch is released — by the
+    /// test (natural exit) or by the terminator (killed child).
+    fn gated_wait(mut self) -> (Self, Arc<WaitLatch>) {
+        let latch = Arc::new(WaitLatch::default());
+        self.wait_gate = Some(latch.clone());
+        (self, latch)
     }
 }
 
@@ -101,6 +126,23 @@ impl Stream for ProcOut<'_> {
     }
 }
 
+/// The shareable stop signal: counts the terminate and releases a
+/// gated `wait`, as a real kill resolves a blocked `waitpid`.
+struct ScriptTerminator {
+    handle: Arc<ProcHandle>,
+    gate: Option<Arc<WaitLatch>>,
+}
+
+impl ProcessTerminator for ScriptTerminator {
+    fn terminate(&self) -> Result<(), Error> {
+        *self.handle.terminates.lock().unwrap() += 1;
+        if let Some(gate) = &self.gate {
+            gate.release();
+        }
+        Ok(())
+    }
+}
+
 impl Process for ScriptProcess {
     fn output(&mut self) -> DynStream<'_, bytes::Bytes> {
         Box::pin(ProcOut { p: self })
@@ -111,15 +153,17 @@ impl Process for ScriptProcess {
         Ok(())
     }
 
-    fn terminate(&mut self) -> Result<(), Error> {
-        *self.handle.terminates.lock().unwrap() += 1;
-        Ok(())
+    fn terminator(&self) -> Arc<dyn ProcessTerminator> {
+        Arc::new(ScriptTerminator {
+            handle: self.handle.clone(),
+            gate: self.wait_gate.clone(),
+        })
     }
 
     fn wait(&mut self) -> Result<i32, Error> {
         *self.handle.waits.lock().unwrap() += 1;
         if let Some(gate) = self.wait_gate.take() {
-            let _ = gate.recv();
+            gate.wait();
         }
         Ok(self.exit)
     }
@@ -986,7 +1030,6 @@ async fn eof_exit_wait_is_detached_and_releases_the_held_terminal() {
     // until the test releases the gate. The trailing `done` decodes at
     // EOF and queues `Finished`, but that event is held for the exit
     // status — and the poll path must not stall inside `wait`.
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (proc, h) = ScriptProcess::new(
         vec![
             "{\"type\":\"delta\",\"text\":\"hi\"}\n",
@@ -994,7 +1037,7 @@ async fn eof_exit_wait_is_detached_and_releases_the_held_terminal() {
         ],
         0,
     );
-    let proc = proc.gated_wait(release_rx);
+    let (proc, gate) = proc.gated_wait();
     let (a, _fx) = jsonl_adapter(proc);
     let mut stream = a
         .chat_stream(ChatRequest::default(), &RequestControl::default())
@@ -1028,7 +1071,7 @@ async fn eof_exit_wait_is_detached_and_releases_the_held_terminal() {
 
     // Releasing the child's `wait` resolves the exit status; the held
     // `Finished` is then released because `finish` accepts code 0.
-    release_tx.send(()).unwrap();
+    gate.release();
     let rest = collect(stream).await.unwrap();
     assert!(
         matches!(rest.last(), Some(StreamEvent::Finished { .. })),
@@ -1060,11 +1103,13 @@ async fn a_refused_exit_status_suppresses_the_queued_finished() {
 
 #[tokio::test]
 async fn cancellation_during_exit_wait_still_terminates_the_child() {
-    // Cancellation must not sit behind a still-running child's `wait`:
-    // the session reports `Cancelled` while reaping runs detached.
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // The child closed its pipes but keeps running: `wait` is blocked
+    // on the gate. Cancellation must still stop the child — the
+    // terminator handle does not need the lock `wait` holds, and
+    // terminating releases that blocked wait so the child is reaped
+    // exactly once.
     let (proc, h) = ScriptProcess::new(vec!["{\"type\":\"done\"}"], 0);
-    let proc = proc.gated_wait(release_rx);
+    let (proc, _gate) = proc.gated_wait();
     let (a, _fx) = jsonl_adapter(proc);
     let ctrl = RequestControl::default();
     let cancel = ctrl.cancel.clone();
@@ -1085,12 +1130,12 @@ async fn cancellation_during_exit_wait_still_terminates_the_child() {
         stream.as_mut().poll_next(&mut cx),
         Poll::Ready(Some(Err(Error::Cancelled)))
     ));
-    // Free the blocked `wait`; the detached reaper then terminates
-    // and collects the child.
-    release_tx.send(()).unwrap();
+    // Termination itself released the blocked `wait`: the exit
+    // worker's `wait` is the child's single reap — no second `wait`
+    // queues behind it.
     await_reaped(
-        || *h.terminates.lock().unwrap() == 1 && *h.waits.lock().unwrap() == 2,
-        "the detached reaper never terminated and collected the child",
+        || *h.terminates.lock().unwrap() == 1 && *h.waits.lock().unwrap() == 1,
+        "termination never released the child's blocked wait",
     );
 }
 

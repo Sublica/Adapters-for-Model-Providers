@@ -11,6 +11,7 @@ pub mod auth;
 pub mod broker;
 pub mod capabilities;
 pub mod catalog;
+mod detached;
 pub mod effects;
 pub mod oauth;
 pub mod protocols;

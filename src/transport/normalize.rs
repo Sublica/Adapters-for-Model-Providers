@@ -59,13 +59,12 @@ impl NormalizedStream {
     /// Drop the upstream off the poll path. `Drop` of a provider
     /// stream can synchronously terminate and reap a child process;
     /// running it inside `poll_next` would block the executor thread
-    /// that still owes the caller the terminal event. If the thread
-    /// cannot be spawned the closure — and the stream — drops here.
+    /// that still owes the caller the terminal event. The job waits
+    /// parked when no worker can start — the blocking destructor
+    /// never runs in place.
     fn release(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let _ = std::thread::Builder::new()
-                .name("a4mp-stream-release".into())
-                .spawn(move || drop(inner));
+            crate::detached::run_detached(move || drop(inner));
         }
     }
 }
@@ -236,6 +235,54 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the upstream was not released after the terminal event"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn release_parks_the_upstream_when_no_cleanup_worker_can_start() {
+        // A refused worker spawn must not run the upstream destructor
+        // inside `poll_next`: the job waits parked for the worker
+        // that can start, so a blocking `Drop` never stalls the
+        // poller.
+        crate::detached::tests::WORKER_SPAWN_DISABLED.store(true, Ordering::SeqCst);
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let flag = Flag(dropped.clone());
+        let inner = stream::iter(vec![Ok(StreamEvent::Finished { stop: None })]).chain(
+            stream::poll_fn(move |_| {
+                let _ = &flag;
+                Poll::<Option<Result<StreamEvent, crate::api::Error>>>::Pending
+            }),
+        );
+        let mut normalized = NormalizedStream::new(Box::pin(inner));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut normalized).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(StreamEvent::Finished { .. })))
+        ));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the upstream destructor ran inside poll_next when no worker could start"
+        );
+
+        // The parked job runs once a worker can start: the next
+        // detached job is allowed to spawn one, and it drains the
+        // backlog ahead of itself.
+        crate::detached::run_detached(|| {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked upstream was never released once a worker could start"
             );
             std::thread::yield_now();
         }
