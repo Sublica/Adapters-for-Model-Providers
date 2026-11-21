@@ -14,7 +14,7 @@
 //! the blocking destructor it captured — in place.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::task::Waker;
 
@@ -54,14 +54,21 @@ struct Detached {
     /// waker registered under that lock either sees `live` or is
     /// woken — never both missed.
     live: AtomicBool,
-    /// Async `warm` waiters, drained by the scheduler thread once it
-    /// reports `live`. Registration re-checks `live` under this lock,
-    /// which is what closes the check-then-park wake loss.
-    waiters: Mutex<Vec<Waker>>,
-    /// Whether the scheduler-spawn pacer thread is believed to be
+    /// Async `warm` waiters keyed by wait id, drained by the scheduler
+    /// thread once it reports `live`. Registration re-checks `live`
+    /// under this lock, which is what closes the check-then-park wake
+    /// loss. The key keeps one entry per parked wait: a re-poll
+    /// replaces the waker in place and the wait's `Drop` withdraws the
+    /// registration, so a cancelled wait never leaves a stale waker
+    /// behind.
+    waiters: Mutex<Vec<(u64, Waker)>>,
+    /// Next `waiters` key.
+    next_waiter: AtomicU64,
+    /// Whether the shared scheduler pacer thread is believed to be
     /// running — a live pacer or a spawn attempt claimed but not yet
-    /// resolving. The pacer owns the scheduler-spawn retry cadence
-    /// that a blocking `warm` used to run on its caller's thread.
+    /// resolving. The pacer owns the cold-start retry for callers that
+    /// park no async wait; a parked `warm` arms its own pacer when
+    /// this one's spawn could not start.
     pacer: AtomicBool,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
@@ -69,6 +76,9 @@ struct Detached {
     /// Test seam: refuse the next N scheduler spawns on this backlog.
     #[cfg(test)]
     refuse_scheduler_spawns: std::sync::atomic::AtomicU32,
+    /// Test seam: refuse the next N pacer spawns on this backlog.
+    #[cfg(test)]
+    refuse_pacer_spawns: std::sync::atomic::AtomicU32,
 }
 
 impl Detached {
@@ -81,11 +91,14 @@ impl Detached {
             scheduler: AtomicBool::new(false),
             live: AtomicBool::new(false),
             waiters: Mutex::new(Vec::new()),
+            next_waiter: AtomicU64::new(0),
             pacer: AtomicBool::new(false),
             #[cfg(test)]
             refuse_spawns: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             refuse_scheduler_spawns: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            refuse_pacer_spawns: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -114,9 +127,9 @@ pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
 /// scheduler is already running and observing the recovery on its own.
 ///
 /// While the scheduler spawn itself keeps refusing, a dedicated pacer
-/// thread paces the attempts off the executor — the wait must not hold
-/// the caller's thread, because the request would then hold its
-/// already-open resources without observing cancellation, and a
+/// thread owns the cold-start retry off the executor — the wait must
+/// not hold the caller's thread, because the request would then hold
+/// its already-open resources without observing cancellation, and a
 /// single-threaded runtime would stall. The wait parks on a waker the
 /// scheduler thread raises when it reports `live`; accepting the
 /// resource earlier could park its later cleanup with nobody left to
@@ -127,24 +140,112 @@ pub(crate) async fn warm(cancel: &CancellationToken) -> Result<(), Error> {
     while !state.live.load(Ordering::SeqCst) {
         ensure_scheduler(state);
         ensure_pacer(state);
-        let mut cancelled = Box::pin(cancel.cancelled());
-        let ready = std::future::poll_fn(|cx| {
-            if cancelled.as_mut().poll(cx).is_ready() {
-                return std::task::Poll::Ready(false);
-            }
-            let mut waiters = state.waiters.lock().expect("detached waiters poisoned");
-            if state.live.load(Ordering::SeqCst) {
-                return std::task::Poll::Ready(true);
-            }
-            waiters.push(cx.waker().clone());
-            std::task::Poll::Pending
-        })
-        .await;
-        if !ready {
+        if !WarmWait::new(state, cancel).await {
             return Err(Error::Cancelled);
         }
     }
     Ok(())
+}
+
+/// One parked `warm` wait: a keyed waker registration plus the wait's
+/// own retry owner. The shared pacer owns cold-start retry whenever it
+/// could start; when its spawn was refused alongside the scheduler's,
+/// this wait arms a pacer of its own so the retry still has a live
+/// owner — cancellable with the wait, stood down on `live`, and never
+/// competing for the scheduler's thread slot (it claims the slot in
+/// place instead of spending it on retries). `Drop` withdraws the
+/// registration and stands the pacer down, so a cancelled or abandoned
+/// wait leaves neither a stale waker nor an orphaned retry thread.
+struct WarmWait {
+    state: &'static Detached,
+    /// `waiters` key: a re-poll replaces the waker under this id
+    /// instead of appending one entry per poll.
+    id: u64,
+    /// This wait's cancellation, polled for `Error::Cancelled`.
+    cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    /// Stands down the wait-owned pacer when the wait resolves.
+    stop: CancellationToken,
+    /// Set once the wait-owned pacer arm has been attempted, so a
+    /// re-poll does not stack another thread on the same wait.
+    armed: bool,
+}
+
+impl WarmWait {
+    fn new(state: &'static Detached, cancel: &CancellationToken) -> Self {
+        Self {
+            state,
+            id: state.next_waiter.fetch_add(1, Ordering::SeqCst),
+            cancelled: Box::pin(cancel.clone().cancelled_owned()),
+            stop: CancellationToken::new(),
+            armed: false,
+        }
+    }
+}
+
+impl std::future::Future for WarmWait {
+    /// `true` once the scheduler reports `live`, `false` on cancel.
+    type Output = bool;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(false);
+        }
+        if !self.armed {
+            self.armed = true;
+            if !self.state.live.load(Ordering::SeqCst) && !self.state.pacer.load(Ordering::SeqCst) {
+                let state = self.state;
+                let stop = self.stop.clone();
+                if !refuse_pacer_spawn(state) {
+                    let _ = std::thread::Builder::new()
+                        .name("a4mp-detached-warm-pacer".into())
+                        .spawn(move || pace_until_live(state, stop));
+                }
+            }
+        }
+        let mut waiters = self
+            .state
+            .waiters
+            .lock()
+            .expect("detached waiters poisoned");
+        if self.state.live.load(Ordering::SeqCst) {
+            waiters.retain(|entry| entry.0 != self.id);
+            return std::task::Poll::Ready(true);
+        }
+        match waiters.iter_mut().find(|entry| entry.0 == self.id) {
+            Some((_, waker)) if waker.will_wake(cx.waker()) => {}
+            Some((_, waker)) => *waker = cx.waker().clone(),
+            None => waiters.push((self.id, cx.waker().clone())),
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for WarmWait {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.state
+            .waiters
+            .lock()
+            .expect("detached waiters poisoned")
+            .retain(|entry| entry.0 != self.id);
+    }
+}
+
+/// Test seam: refuse one pacer spawn — shared or wait-owned.
+#[cfg(test)]
+fn refuse_pacer_spawn(state: &Detached) -> bool {
+    state
+        .refuse_pacer_spawns
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+#[cfg(not(test))]
+fn refuse_pacer_spawn(_state: &Detached) -> bool {
+    false
 }
 
 /// One non-blocking scheduler start, for constructors that will park a
@@ -216,35 +317,49 @@ fn ensure_scheduler(state: &'static Detached) -> bool {
     true
 }
 
-/// Start the scheduler-spawn pacer while the scheduler is not yet
-/// `live`. `warm` must not pace that spawn on its caller's thread —
-/// the request has to yield to the executor and stay cancellable — so
-/// the cadence lives on a thread of its own. Once `live` lands the
+/// Start the shared scheduler pacer while the scheduler is not yet
+/// `live`. `warm` must not own cold-start retry on its caller's thread
+/// — the request has to yield to the executor and stay cancellable —
+/// so the cadence lives on a thread of its own. Once `live` lands the
 /// scheduler never retires, so the pacer exits and is never needed
 /// again.
 fn ensure_pacer(state: &'static Detached) {
     if state.live.load(Ordering::SeqCst) || state.pacer.swap(true, Ordering::SeqCst) {
         return;
     }
+    #[cfg(test)]
+    if refuse_pacer_spawn(state) {
+        state.pacer.store(false, Ordering::SeqCst);
+        return;
+    }
     if std::thread::Builder::new()
         .name("a4mp-detached-pacer".into())
-        .spawn(move || pacer(state))
+        .spawn(move || {
+            pace_until_live(state, CancellationToken::new());
+            state.pacer.store(false, Ordering::SeqCst);
+        })
         .is_err()
     {
         state.pacer.store(false, Ordering::SeqCst);
     }
 }
 
-/// The cold-start pacer: retry the scheduler spawn on the usual
-/// cadence until a scheduler thread reports `live`, then retire.
-/// Parked `warm` waiters are woken by the scheduler itself; the pacer
-/// only owes them the spawn attempts.
-fn pacer(state: &'static Detached) {
-    while !state.live.load(Ordering::SeqCst) {
-        ensure_scheduler(state);
+/// The cold-start retry driver: claim the scheduler claim itself
+/// instead of retrying the spawn — a pacer that kept a thread slot
+/// while retrying would starve the scheduler it exists to start when
+/// only one slot is free, so this thread runs the scheduler in place
+/// the moment the claim is open. `stop` stands a wait-owned pacer
+/// down when its wait resolves; the shared pacer passes a fresh token
+/// and runs until `live` lands. Parked `warm` waiters are woken by
+/// the scheduler itself; the pacer only owes them the claim.
+fn pace_until_live(state: &'static Detached, stop: CancellationToken) {
+    while !state.live.load(Ordering::SeqCst) && !stop.is_cancelled() {
+        if !state.scheduler.swap(true, Ordering::SeqCst) {
+            scheduler(state);
+            return;
+        }
         std::thread::sleep(SPAWN_RETRY_DELAY);
     }
-    state.pacer.store(false, Ordering::SeqCst);
 }
 
 /// Wake every parked `warm` waiter. Called by the scheduler thread
@@ -253,7 +368,7 @@ fn pacer(state: &'static Detached) {
 /// this drain or sees `live` when it registers.
 fn wake_waiters(state: &Detached) {
     let waiters = std::mem::take(&mut *state.waiters.lock().expect("detached waiters poisoned"));
-    for waker in waiters {
+    for (_, waker) in waiters {
         waker.wake();
     }
 }
@@ -431,6 +546,22 @@ pub(crate) mod tests {
                 .refuse_scheduler_spawns
                 .store(count, Ordering::SeqCst);
         }
+
+        /// Refuse the next `count` pacer spawns on this backlog only —
+        /// shared or wait-owned — so a cold start with no retry thread
+        /// available is exercised too.
+        pub(crate) fn refuse_pacer_spawns(&self, count: u32) {
+            self.0.refuse_pacer_spawns.store(count, Ordering::SeqCst);
+        }
+
+        /// How many `warm` waiters are parked on this backlog.
+        pub(crate) fn parked_waiters(&self) -> usize {
+            self.0
+                .waiters
+                .lock()
+                .expect("detached waiters poisoned")
+                .len()
+        }
     }
 
     impl Drop for Isolated {
@@ -506,9 +637,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cold_start_refusals_recover_through_the_warm_pace() {
         // Cold-start exhaustion refuses every early scheduler start —
-        // `warm` must not accept the resource while the pacer owns no
-        // live thread, so its wait stays parked while the pacer thread
-        // retries the spawn until one lands. A drainer refusal
+        // `warm` must not accept the resource while no retry owner is
+        // live, so its wait stays parked while the shared pacer thread
+        // claims the scheduler slot in place. A drainer refusal
         // afterwards still drains on its own: the retry owner already
         // exists and no later enqueue is needed.
         let isolated = isolate();
@@ -534,13 +665,74 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cold_start_recovers_through_the_waits_own_pacer() {
+        // Both the scheduler start and the shared pacer start are
+        // refused: the parked wait arms its own pacer, which claims
+        // the scheduler slot in place — one available thread is
+        // enough, and no second request has to arrive.
+        let isolated = isolate();
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(1);
+        warm(&tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("the wait's own pacer claims the scheduler slot in place");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_warmup_leaves_no_wakers() {
+        // A parked wait keeps exactly one waiter registration across
+        // re-polls, and cancellation or dropping the future withdraws
+        // it — sustained refusal must not grow a stale-waker backlog.
+        let isolated = isolate();
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        {
+            let mut wait = Box::pin(warm(&cancel));
+            for _ in 0..4 {
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                isolated.parked_waiters(),
+                1,
+                "re-polls stacked waker registrations"
+            );
+            cancel.cancel();
+            match wait.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(crate::api::Error::Cancelled)) => {}
+                other => panic!("expected cancellation, got {other:?}"),
+            }
+            assert_eq!(
+                isolated.parked_waiters(),
+                0,
+                "a cancelled wait left its waker registered"
+            );
+        }
+        {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut wait = Box::pin(warm(&cancel));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(isolated.parked_waiters(), 1);
+            drop(wait);
+            assert_eq!(
+                isolated.parked_waiters(),
+                0,
+                "a dropped wait left its waker registered"
+            );
+        }
+    }
+
     #[test]
     fn a_refused_scheduler_start_recovers_via_the_enqueue_retry() {
         // Cold-start exhaustion can refuse the scheduler's own spawn
         // alongside the drainer's. The enqueue path re-attempts the
-        // scheduler spawn on the refusal signal, so once transient
-        // capacity returns the pacer exists and the parked job drains —
-        // no unrelated later enqueue required.
+        // scheduler spawn on the refusal signal and arms the shared
+        // pacer, which claims the scheduler slot in place — so once
+        // transient capacity returns the parked job drains with no
+        // unrelated later enqueue required.
         let isolated = isolate();
         isolated.refuse_scheduler_spawns(1);
         isolated.refuse_next_spawns(2);

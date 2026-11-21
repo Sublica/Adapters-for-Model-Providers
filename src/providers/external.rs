@@ -2215,15 +2215,17 @@ mod tests {
 
     #[test]
     fn cold_start_scheduler_refusals_cancel_before_the_spawn() {
-        // Repeated scheduler-spawn refusals park `chat_stream` inside
-        // the detached warm-up: the request yields to the executor
-        // instead of sleeping on it, so cancellation still lands and
-        // the child is never spawned while no retry owner exists.
+        // Repeated scheduler- and pacer-spawn refusals park
+        // `chat_stream` inside the detached warm-up: the request
+        // yields to the executor instead of sleeping on it, so
+        // cancellation still lands and the child is never spawned
+        // while no retry owner exists.
         let isolated = crate::detached::tests::isolate();
-        // Enough refusals that the pacer's 50ms cadence cannot land a
-        // scheduler between the two polls below; the few dozen left
-        // over expire on their own once the test returns.
+        // Enough refusals that no retry thread can land between the
+        // two polls below; the few dozen left over expire on their
+        // own once the test returns.
         isolated.refuse_scheduler_spawns(64);
+        isolated.refuse_pacer_spawns(64);
         let (adapter, effects) = adapter_with(StubProcess {
             handle: Arc::new(StubHandle::default()),
             chunks: VecDeque::new(),

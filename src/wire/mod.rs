@@ -177,6 +177,14 @@ impl WireBridge {
     ) -> Result<BridgeEventStream, Error> {
         let (request, report) = decode_chat_request(self.dialect, body)?;
         let model = request.model.clone();
+        // The normalized stream parks its upstream release on the
+        // detached backlog when the adapter's stream ends, so the
+        // scheduler must be live before the adapter opens that
+        // stream — the normalizer's own prewarm is only a best-effort
+        // kick, and a refused cold start at stream end would leave the
+        // upstream queued after capacity recovers. The wait yields to
+        // the executor and honors `ctrl.cancel`.
+        crate::detached::warm(&ctrl.cancel).await?;
         // Normalize at the bridge boundary: a custom adapter whose
         // stream ends without a terminal event must reach the dialect
         // encoder as `Interrupted`, never as silence that `finish()`
@@ -390,5 +398,82 @@ pub(crate) fn sse(event: Option<&str>, data: Value) -> SseEvent {
         event: event.map(str::to_owned),
         data: data.to_string(),
         id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Custom adapter recording whether its stream was opened.
+    struct RecordingAdapter {
+        target: ServiceTarget,
+        opened: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for RecordingAdapter {
+        fn target(&self) -> &ServiceTarget {
+            &self.target
+        }
+
+        async fn chat_stream(
+            &self,
+            _req: ChatRequest,
+            _ctrl: &RequestControl,
+        ) -> Result<DynStream<'static, StreamEvent>, Error> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures_util::stream::pending()))
+        }
+    }
+
+    #[test]
+    fn cancelled_warmup_keeps_a_custom_adapters_stream_closed() {
+        // A cold start that refuses both the scheduler and the pacer
+        // parks the bridge inside the detached warm-up: the request
+        // yields to the executor, cancellation still lands, and the
+        // custom adapter's stream is never opened while no retry
+        // owner is live.
+        let isolated = crate::detached::tests::isolate();
+        // Enough refusals that no retry thread can land between the
+        // two polls below; the leftovers expire with the test.
+        isolated.refuse_scheduler_spawns(64);
+        isolated.refuse_pacer_spawns(64);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let adapter = RecordingAdapter {
+            target: ServiceTarget::new(
+                "stub",
+                Protocol::Other("stub".into()),
+                url::Url::parse("https://adapter.invalid/").unwrap(),
+            ),
+            opened: opened.clone(),
+        };
+        let bridge = WireBridge::new(Arc::new(adapter), WireDialect::OpenAiChatCompletions);
+        let ctrl = RequestControl::default();
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let mut request = Box::pin(bridge.chat_stream(body, &ctrl));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(
+            request.as_mut().poll(&mut cx).is_pending(),
+            "a refused cold start parked on the caller instead of yielding"
+        );
+        ctrl.cancel.cancel();
+        match request.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(Error::Cancelled)) => {}
+            Poll::Ready(Err(e)) => panic!("expected cancellation, got {e:?}"),
+            Poll::Ready(Ok(_)) | Poll::Pending => {
+                panic!("the request ignored cancellation while no scheduler could start")
+            }
+        }
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "the custom adapter's stream opened before the scheduler was live"
+        );
     }
 }
