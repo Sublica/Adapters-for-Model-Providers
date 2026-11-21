@@ -476,4 +476,39 @@ mod tests {
             "the custom adapter's stream opened before the scheduler was live"
         );
     }
+
+    #[tokio::test]
+    async fn a_pre_cancelled_request_never_opens_the_adapters_stream() {
+        // With the scheduler already live the warm-up resolves without
+        // ever parking on the cancellation future — an already-
+        // cancelled token must still stop the custom adapter's stream
+        // from opening.
+        let _isolated = crate::detached::tests::isolate();
+        crate::detached::warm(&tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("the scheduler warms on a fresh backlog");
+        let opened = Arc::new(AtomicUsize::new(0));
+        let adapter = RecordingAdapter {
+            target: ServiceTarget::new(
+                "stub",
+                Protocol::Other("stub".into()),
+                url::Url::parse("https://adapter.invalid/").unwrap(),
+            ),
+            opened: opened.clone(),
+        };
+        let bridge = WireBridge::new(Arc::new(adapter), WireDialect::OpenAiChatCompletions);
+        let ctrl = RequestControl::default();
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        ctrl.cancel.cancel();
+        match bridge.chat_stream(body, &ctrl).await {
+            Err(Error::Cancelled) => {}
+            Err(e) => panic!("expected cancellation, got {e:?}"),
+            Ok(_) => panic!("a pre-cancelled request opened the adapter's stream"),
+        }
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "the custom adapter's stream opened for a pre-cancelled request"
+        );
+    }
 }
