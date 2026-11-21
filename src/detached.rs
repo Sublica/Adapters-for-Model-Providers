@@ -56,8 +56,10 @@ struct Deferred {
     /// cadence the timer thread and the shared fallback deliver.
     heap: BinaryHeap<Reverse<(Instant, u64)>>,
     /// The runtime that last drove each deferred wait's poll,
-    /// refreshed at each deferred round and absent for a wait polled
-    /// outside tokio.
+    /// refreshed on every pending poll that has an outstanding
+    /// deadline — a wait re-driven by another runtime moves the
+    /// driver the fallback can stay with — and absent for a wait
+    /// polled outside tokio.
     runtimes: BTreeMap<u64, tokio::runtime::Handle>,
 }
 
@@ -147,11 +149,19 @@ struct Detached {
     /// and starve unrelated work and cancellation between them. The
     /// task belongs to a runtime that is driving a pending wait — a
     /// spawned task suspends with its runtime, so a wait's own poll
-    /// hands the arm to the runtime driving it, and a reconcile no
-    /// wait is driving hands it to the runtime the deadline's owner
-    /// recorded instead of parking the waits behind one that can
-    /// never fire again.
+    /// hands the arm to the runtime driving it. A reconcile no wait
+    /// is driving chooses nobody itself: a `timers` record says where
+    /// a wait last polled, not whether that runtime still runs, so it
+    /// wakes the parked waits and lets a poll on a live runtime take
+    /// the arm instead of trusting a record that may already have
+    /// stopped.
     runtime_delay: Mutex<Option<RuntimeDelay>>,
+    /// A fallback-driver wake round is being delivered: a reconcile
+    /// that finds no driving owner for the armed delay wakes the
+    /// parked waits so one on a live runtime takes it — and a re-poll
+    /// nested inside that wake must not open a second round over the
+    /// registrations the first one is rebuilding.
+    rearm_wake: AtomicBool,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
     refuse_spawns: std::sync::atomic::AtomicU32,
@@ -207,6 +217,7 @@ impl Detached {
             #[cfg(test)]
             timer_attempts: std::sync::atomic::AtomicU32::new(0),
             runtime_delay: Mutex::new(None),
+            rearm_wake: AtomicBool::new(false),
             #[cfg(test)]
             delay_attempts: std::sync::atomic::AtomicU32::new(0),
         }
@@ -441,22 +452,28 @@ impl std::future::Future for WarmWait {
                     let mut timers = self.state.timers.lock().expect("detached timers poisoned");
                     timers.heap.retain(|entry| entry.0.1 != self.id);
                     timers.heap.push(Reverse((retry_at, self.id)));
-                    // The fallback's wake must live where a pending
-                    // wait is driven: record the runtime this poll
-                    // ran on so a later reconcile — a `Drop` on a
-                    // foreign or stopped runtime — keeps the arm
-                    // with a driver that can still fire it.
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => {
-                            timers.runtimes.insert(self.id, handle);
-                        }
-                        Err(_) => {
-                            timers.runtimes.remove(&self.id);
-                        }
-                    }
                 }
                 self.state.timer_wake.notify_one();
                 ensure_timer(self.state);
+            }
+        }
+        // The fallback's wake must live where a pending wait is
+        // driven: record the runtime driving this poll whenever a
+        // deadline is outstanding — not only on the round that parked
+        // it. A wait re-driven by another runtime before its deadline
+        // passes moves the driver the shared arm can stay with; a
+        // record left pointing at the runtime that stopped would hand
+        // the arm to a task that can never fire again.
+        let driving = tokio::runtime::Handle::try_current().ok();
+        if self.retry_at.is_some() {
+            let mut timers = self.state.timers.lock().expect("detached timers poisoned");
+            match &driving {
+                Some(handle) => {
+                    timers.runtimes.insert(self.id, handle.clone());
+                }
+                None => {
+                    timers.runtimes.remove(&self.id);
+                }
             }
         }
         // Parked until `live` or cancellation: keep the backlog's one
@@ -467,7 +484,7 @@ impl std::future::Future for WarmWait {
         // wait and each wait's own deadline gate decides whether it
         // spends a round. This poll's runtime is the driving context
         // the arm must be owned by.
-        reconcile_runtime_delay(self.state, tokio::runtime::Handle::try_current().ok());
+        reconcile_runtime_delay(self.state, driving);
         // A failed arm may have drained this registration through the
         // failure wake — keep exactly one entry parked, and re-check
         // `live` under the lock so a landing scheduler cannot pass.
@@ -587,10 +604,13 @@ async fn run_retry_delay(state: &'static Detached, deadline: Instant, spent: Arc
 /// reconciling context: a wait's own poll is driven by the runtime
 /// that ran it, so the arm belongs to that runtime — while a
 /// reconcile no pending wait is driving, a `Drop` on whatever thread
-/// drops the future, never claims the arm for its own context and
-/// instead hands it to the runtime the deadline's owner recorded, or
-/// leaves an arm whose runtime still drives a parked wait in place.
-/// An empty deadline queue — or `live` — retires the task outright.
+/// drops the future, claims nothing itself. A `timers` record only
+/// says where a wait last polled, not whether that runtime is still
+/// driven, so such a reconcile keeps an arm whose runtime a pending
+/// wait still records and otherwise wakes the parked waits: the next
+/// poll on a live runtime takes the arm, and the deadline it arms
+/// toward stays the earliest parked one whichever driver lands. An
+/// empty deadline queue — or `live` — retires the task outright.
 /// Outside a tokio runtime there is no task queue to arm: the
 /// `timers` delivery path stands alone there.
 fn reconcile_runtime_delay(state: &'static Detached, driving: Option<tokio::runtime::Handle>) {
@@ -610,7 +630,7 @@ fn reconcile_runtime_delay(state: &'static Detached, driving: Option<tokio::runt
     } else {
         timers.heap.peek().map(|&Reverse((at, id))| (at, id))
     };
-    let Some((deadline, owner)) = earliest else {
+    let Some((deadline, _)) = earliest else {
         if let Some(delay) = slot.take() {
             delay.task.abort();
         }
@@ -637,10 +657,13 @@ fn reconcile_runtime_delay(state: &'static Detached, driving: Option<tokio::runt
     }
     // No pending wait is driving this reconcile — a wait's `Drop`,
     // on whatever thread drops the future — so its context must
-    // never claim the arm: a runtime that stops driving afterwards
-    // would leave every parked wait behind a task that can never
-    // fire. An arm whose runtime still drives a pending wait stays
-    // exactly where it is.
+    // never claim the arm, and neither can a `timers` record: a
+    // record says where a wait last polled, not whether that runtime
+    // is still driven, and picking the earliest deadline's owner can
+    // hand the fallback to a runtime that stopped entirely, leaving
+    // every parked wait behind a task that can never fire. An arm
+    // whose runtime a pending wait still records stays exactly where
+    // it is.
     if slot.as_ref().is_some_and(|delay| {
         usable(delay)
             && timers
@@ -650,29 +673,21 @@ fn reconcile_runtime_delay(state: &'static Detached, driving: Option<tokio::runt
     }) {
         return;
     }
-    // The arm is spent, finished, misaligned, or owned by a runtime
-    // no pending wait uses: hand it to the runtime the earliest
-    // deadline's owner last polled on — any other parked wait's
-    // driver stands in when that owner recorded none.
-    match timers
-        .runtimes
-        .get(&owner)
-        .or_else(|| timers.runtimes.values().next())
-        .cloned()
-    {
-        Some(handle) => arm_runtime_delay(state, &mut slot, handle, deadline),
-        None => {
-            // No pending wait runs on a tokio runtime: a usable arm
-            // on any live runtime still fires the shared wake, so
-            // leave it — this context only stands in when nothing is
-            // armed, exactly like a reconcile with no task queue.
-            if slot.as_ref().is_none_or(|delay| !usable(delay))
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                arm_runtime_delay(state, &mut slot, handle, deadline);
-            }
-        }
+    // Every other case is decided by the waits themselves: wake them
+    // so a poll on a runtime still being driven takes the arm — the
+    // deadline it arms toward stays the earliest parked one
+    // whichever driver lands, so the choice never follows whose
+    // deadline it is. Exactly one wake round, delivered outside the
+    // locks: an inline executor re-polls inside `wake`, and a nested
+    // reconcile must not start a second round over the registrations
+    // this one is rebuilding.
+    if state.rearm_wake.swap(true, Ordering::SeqCst) {
+        return;
     }
+    drop(timers);
+    drop(slot);
+    wake_waiters(state);
+    state.rearm_wake.store(false, Ordering::SeqCst);
 }
 
 /// Abort whatever is armed and spawn the shared fallback delay on
@@ -1275,6 +1290,19 @@ pub(crate) mod tests {
                 .expect("detached timers poisoned")
                 .heap
                 .len()
+        }
+
+        /// The runtime recorded as driving wait `id`'s deferred
+        /// retry, so the record following a re-poll on another
+        /// runtime can be asserted.
+        pub(crate) fn recorded_driver(&self, id: u64) -> Option<tokio::runtime::Id> {
+            self.0
+                .timers
+                .lock()
+                .expect("detached timers poisoned")
+                .runtimes
+                .get(&id)
+                .map(|handle| handle.id())
         }
 
         /// How many `warm` waiters are parked on this backlog.
@@ -2695,6 +2723,148 @@ pub(crate) mod tests {
                 2,
                 "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
             );
+            // Thread capacity returning mid-wait is the passage of
+            // the outage, not a second request: the fallback on B
+            // fires the deadline, the round it re-drives lands a
+            // pacer, and the pacer claims the scheduler slot in
+            // place.
+            tokio::spawn(async move {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                state.refuse_pacer_spawns.store(0, Ordering::SeqCst);
+            });
+            parked
+                .await
+                .expect("the parked wait's task never completed")
+                .expect("the wait stayed parked behind a stranded fallback");
+        });
+    }
+
+    #[test]
+    fn a_wait_repolled_on_a_new_runtime_refreshes_the_driver_record() {
+        // The driver record tracks the poll, not the round that
+        // parked the deadline: a wait first polled on runtime A and
+        // re-driven on runtime B while its deadline is still
+        // outstanding must record B — left pointing at the runtime
+        // that stopped, a later reconcile would send the shared
+        // fallback to a task that can never fire again.
+        let isolated = isolate();
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        isolated.refuse_timer_spawns(u32::MAX);
+        let runtime_a = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        let runtime_b = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        // Leak the token: the parked wait outlives the drive rounds.
+        let cancel = Box::leak(Box::new(tokio_util::sync::CancellationToken::new()));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut wait = Box::pin(warm(cancel));
+        {
+            let _guard = runtime_a.enter();
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            isolated.recorded_driver(0),
+            Some(runtime_a.handle().id()),
+            "the first poll did not record the runtime that drove it"
+        );
+        // Re-driven on B before its deadline passes: the record
+        // follows the poll, not the round that parked the deadline.
+        {
+            let _guard = runtime_b.enter();
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            isolated.recorded_driver(0),
+            Some(runtime_b.handle().id()),
+            "a re-poll on a new runtime left the driver record stale"
+        );
+        drop(wait);
+        assert_eq!(
+            isolated.recorded_driver(0),
+            None,
+            "a dropped wait left its driver record behind"
+        );
+    }
+
+    #[test]
+    fn a_dropped_delay_owner_wakes_a_driven_wait_to_take_the_fallback() {
+        // Deadline order is not runtime order: the earliest parked
+        // deadline can belong to a wait on a runtime that already
+        // stopped, while another wait sits parked on a live one and
+        // the shared delay is armed on a third. Dropping the wait
+        // that owned the armed runtime must not hand the fallback to
+        // the earliest deadline's stopped driver — the wake lets the
+        // driven wait take the arm instead, so its retry wake still
+        // lands once thread capacity returns.
+        let isolated = isolate();
+        let state = isolated.0;
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        isolated.refuse_timer_spawns(u32::MAX);
+        let runtime_a = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        let runtime_c = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        // Leak the token: the parked waits outlive their contexts.
+        let cancel = Box::leak(Box::new(tokio_util::sync::CancellationToken::new()));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // The earliest deadline parks on A — a runtime that is never
+        // driven again, so a task armed on it can never fire.
+        let _wait_a = {
+            let _guard = runtime_a.enter();
+            let mut wait = Box::pin(warm(cancel));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            wait
+        };
+        let runtime_b = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        runtime_b.block_on(async {
+            let cancel_b = tokio_util::sync::CancellationToken::new();
+            let watchdog = cancel_b.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                watchdog.cancel();
+            });
+            let parked = tokio::spawn(async move { warm(&cancel_b).await });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // B's wait parks and takes the arm to the runtime driving
+            // it.
+            while isolated.delay_attempts() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the arm was never handed to the driving runtime"
+                );
+                tokio::task::yield_now().await;
+            }
+            // A third wait parks on C — the arm follows the driver
+            // that ran its poll.
+            let wait_c = {
+                let _guard = runtime_c.enter();
+                let mut wait = Box::pin(warm(cancel));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                wait
+            };
+            assert_eq!(isolated.delay_attempts(), 3);
+            // Dropping C's last wait must not send the arm to the
+            // earliest deadline's stopped driver on A: the wake lets
+            // B's parked wait re-take it.
+            drop(wait_c);
+            while isolated.delay_attempts() < 4 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the fallback never reached the driven runtime"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(isolated.delay_armed());
             // Thread capacity returning mid-wait is the passage of
             // the outage, not a second request: the fallback on B
             // fires the deadline, the round it re-drives lands a
