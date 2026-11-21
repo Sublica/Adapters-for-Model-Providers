@@ -89,13 +89,14 @@ struct Detached {
     /// Signals `timers` changes to the timer thread.
     timer_wake: Condvar,
     /// Whether the arm-retry timer is believed running — a live timer
-    /// or a spawn attempt claimed but not yet resolved. A wait only
-    /// defers its next arm behind `timers` while this holds: with no
-    /// timer there is no wake at the deadline, so the wait keeps its
-    /// arm on the same deadline cadence in place and each poll
-    /// re-attempts the timer claim — its refusal is what re-wakes the
-    /// next poll, the only way a freed slot is ever observed while
-    /// every retry thread is still refused.
+    /// or a spawn attempt claimed but not yet resolved. The timer is
+    /// optional: a wait defers its next arm behind `timers` for it to
+    /// deliver and attempts this claim on that same deadline cadence —
+    /// never between deadlines — so a sustained spawn refusal cannot
+    /// loop the executor on refused thread creations. While no timer
+    /// can run the deferred wait simply stays parked: the next wake
+    /// any backlog activity produces re-polls it, and a due deadline
+    /// retries the round in place.
     timer: AtomicBool,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
@@ -113,6 +114,10 @@ struct Detached {
     /// so a paced retry cadence can be asserted under refusal.
     #[cfg(test)]
     pacer_attempts: std::sync::atomic::AtomicU32,
+    /// Test seam: count timer spawn attempts so a paced claim cadence
+    /// can be asserted under refusal.
+    #[cfg(test)]
+    timer_attempts: std::sync::atomic::AtomicU32,
 }
 
 impl Detached {
@@ -140,6 +145,8 @@ impl Detached {
             refuse_timer_spawns: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             pacer_attempts: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            timer_attempts: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -220,10 +227,10 @@ struct WarmWait {
     armed: bool,
     /// Deadline of this wait's deferred arm retry, parked in `timers`
     /// alongside its wait id — at most one entry per wait, replaced
-    /// each time the retry is re-scheduled. While the deadline has not
-    /// passed — and a timer exists to wake it — the poll skips the
-    /// spawn attempt, so a sustained refusal costs one attempt per
-    /// interval instead of one per wake.
+    /// each time the retry is re-scheduled. The whole round — pacer
+    /// arm and timer claim alike — stays gated on this deadline: a
+    /// poll before it spends nothing, so a sustained refusal costs one
+    /// attempt round per interval instead of one per wake.
     retry_at: Option<Instant>,
 }
 
@@ -276,68 +283,64 @@ impl std::future::Future for WarmWait {
         // when the wait-owned spawn cannot start. A failed arm defers
         // the next attempt behind a `timers` deadline — at most one
         // registration per wait — that the timer thread turns back
-        // into a wake, so a sustained refusal costs one attempt per
-        // interval rather than spinning the executor. While no timer
-        // can run there is nobody to deliver that wake: the arm stays
-        // gated on the same deadline, and each not-due poll re-attacks
-        // the timer claim instead — its refusal releases and re-wakes
-        // this registration, the only way a freed slot is ever
-        // observed while every retry thread is still refused.
-        if !self.armed && !self.state.live.load(Ordering::SeqCst) {
-            if self.retry_at.is_none_or(|at| Instant::now() >= at) {
-                if !self.state.pacer.swap(true, Ordering::SeqCst) {
-                    let state = self.state;
-                    if !refuse_pacer_spawn(state)
-                        && std::thread::Builder::new()
-                            .name("a4mp-detached-warm-pacer".into())
-                            .spawn(move || {
-                                // A panicking pacer must not wedge the
-                                // claim: parked waits re-arm once it is
-                                // released.
-                                let held =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        pace_until_live(state)
-                                    }))
-                                    .unwrap_or(true);
-                                // The claim is released exactly once:
-                                // the takeover path already released
-                                // it inside `pace_until_live`.
-                                if held {
-                                    release_pacer_claim(state);
-                                }
-                            })
-                            .is_ok()
-                    {
-                        self.armed = true;
-                    }
-                    if !self.armed {
-                        release_pacer_claim(state);
-                        ensure_pacer(state);
-                    }
+        // into a wake, so a sustained refusal costs one attempt round
+        // per interval rather than spinning the executor. The timer
+        // claim is attempted inside that same round and stays gated
+        // on the deadline too: while no timer can run there is nobody
+        // to deliver the wake anyway, and re-attempting the spawn on
+        // every poll would loop the executor on refused thread
+        // creations. A wait parked behind a deadline with no timer
+        // simply stays parked — the next wake any backlog activity
+        // produces, an enqueue or a freed claim's release, re-polls
+        // the round in place.
+        if !self.armed
+            && !self.state.live.load(Ordering::SeqCst)
+            && self.retry_at.is_none_or(|at| Instant::now() >= at)
+        {
+            if !self.state.pacer.swap(true, Ordering::SeqCst) {
+                let state = self.state;
+                if !refuse_pacer_spawn(state)
+                    && std::thread::Builder::new()
+                        .name("a4mp-detached-warm-pacer".into())
+                        .spawn(move || {
+                            // A panicking pacer must not wedge the
+                            // claim: parked waits re-arm once it is
+                            // released.
+                            let held =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    pace_until_live(state)
+                                }))
+                                .unwrap_or(true);
+                            // The claim is released exactly once:
+                            // the takeover path already released
+                            // it inside `pace_until_live`.
+                            if held {
+                                release_pacer_claim(state);
+                            }
+                        })
+                        .is_ok()
+                {
+                    self.armed = true;
                 }
-                if !self.armed && !self.state.live.load(Ordering::SeqCst) {
-                    // The arm left this wait without a confirmed owner:
-                    // schedule the delayed retry — replacing this
-                    // wait's one `timers` entry rather than stacking
-                    // another — and start the timer that will wake it.
-                    let retry_at = Instant::now() + SPAWN_RETRY_DELAY;
-                    self.retry_at = Some(retry_at);
-                    {
-                        let mut timers =
-                            self.state.timers.lock().expect("detached timers poisoned");
-                        timers.retain(|entry| entry.0.1 != self.id);
-                        timers.push(Reverse((retry_at, self.id)));
-                    }
-                    self.state.timer_wake.notify_one();
-                    ensure_timer(self.state);
+                if !self.armed {
+                    release_pacer_claim(state);
+                    ensure_pacer(state);
                 }
-            } else if !self.state.timer.load(Ordering::SeqCst) {
-                // The deadline is still ahead but no timer can deliver
-                // its wake: keep the cadence by re-attempting the
-                // timer claim. Its refusal releases and re-wakes this
-                // registration — the wake that drives the next poll —
-                // so the wait keeps observing freed slots without
-                // stacking retries or spinning a fresh arm per wake.
+            }
+            if !self.armed && !self.state.live.load(Ordering::SeqCst) {
+                // The arm left this wait without a confirmed owner:
+                // schedule the delayed retry — replacing this
+                // wait's one `timers` entry rather than stacking
+                // another — and attempt the timer that will wake
+                // it, on this same deadline cadence.
+                let retry_at = Instant::now() + SPAWN_RETRY_DELAY;
+                self.retry_at = Some(retry_at);
+                {
+                    let mut timers = self.state.timers.lock().expect("detached timers poisoned");
+                    timers.retain(|entry| entry.0.1 != self.id);
+                    timers.push(Reverse((retry_at, self.id)));
+                }
+                self.state.timer_wake.notify_one();
                 ensure_timer(self.state);
             }
         }
@@ -510,11 +513,21 @@ fn release_pacer_claim(state: &Detached) {
     wake_waiters(state);
 }
 
-/// Release a scheduler claim whose thread never started and wake the
-/// parked `warm` waits — a freed claim lets a wait's own pacer take
-/// the slot in place.
+/// Release a scheduler claim whose thread never started. Parked `warm`
+/// waits are woken — a freed claim lets a wait's own pacer take the
+/// slot in place — and the arm-retry timer is signalled under the
+/// `timers` lock: its takeover predicate is this same claim, checked
+/// while holding that lock, so a notify serialized behind it reaches a
+/// timer that already parked on an empty deadline queue instead of
+/// being missed. Queued cleanup relies on that takeover — with every
+/// spawn refused, the sleeping timer is the only thread left to run
+/// the scheduler in place.
 fn release_scheduler_claim(state: &Detached) {
     state.scheduler.store(false, Ordering::SeqCst);
+    {
+        let _timers = state.timers.lock().expect("detached timers poisoned");
+        state.timer_wake.notify_one();
+    }
     wake_waiters(state);
 }
 
@@ -550,17 +563,19 @@ fn ensure_timer(state: &'static Detached) {
 }
 
 /// Release a timer claim whose thread never started — or that just
-/// died — and wake the parked `warm` waits: their deferred deadlines
-/// cannot fire without a timer, so the next poll retries the arm in
-/// place and re-attempts the timer.
+/// retired or died — and wake the parked `warm` waits: their deferred
+/// deadlines cannot fire without a timer, so the next poll retries
+/// the arm in place on the deadline cadence.
 fn release_timer_claim(state: &Detached) {
     state.timer.store(false, Ordering::SeqCst);
     wake_waiters(state);
 }
 
-/// Test seam: refuse one timer spawn on this backlog.
+/// Test seam: refuse one timer spawn on this backlog, counting the
+/// attempt so a paced acquisition cadence can be asserted.
 #[cfg(test)]
 fn refuse_timer_spawn(state: &Detached) -> bool {
+    state.timer_attempts.fetch_add(1, Ordering::SeqCst);
     state
         .refuse_timer_spawns
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -568,14 +583,25 @@ fn refuse_timer_spawn(state: &Detached) -> bool {
 }
 
 /// The arm-retry timer. Started the first time a parked `warm` wait
-/// defers a failed arm, then never retires: it parks on `timer_wake`
-/// until the earliest deadline in `timers`, wakes that wait — the
-/// delayed, cancellable retry — and waits for the next one. One
-/// thread services every deferred arm on the backlog, so the paced
-/// retry itself spawns nothing.
+/// defers a failed arm, it parks on `timer_wake` until the earliest
+/// deadline in `timers`, wakes that wait — the delayed, cancellable
+/// retry — and waits for the next one. One thread services every
+/// deferred arm on the backlog, so the paced retry itself spawns
+/// nothing. The timer is retired by `live` — every deferred arm
+/// resolves on the scheduler's wake — or claimed in place for the
+/// scheduler when that claim is free, so a timer holding the last
+/// slot never paces wakes toward spawns that cannot land.
 fn timer(state: &'static Detached) {
     let mut timers = state.timers.lock().expect("detached timers poisoned");
     loop {
+        // Once the scheduler reports `live` every deferred arm is
+        // moot: the waits it would wake resolve on the live wake
+        // instead. Retire — the spawn wrapper releases this claim
+        // exactly once — rather than hold a thread slot parked on an
+        // empty queue.
+        if state.live.load(Ordering::SeqCst) {
+            return;
+        }
         // A running timer may be holding the last thread slot while
         // the scheduler still has no owner — then every deadline it
         // services wakes a wait toward a pacer spawn that can never
@@ -726,6 +752,14 @@ fn schedule_retry(state: &'static Detached) {
 /// queued work.
 fn scheduler(state: &'static Detached) {
     state.live.store(true, Ordering::SeqCst);
+    // Retire the arm-retry timer: it checks `live` while holding the
+    // `timers` lock, so a notify serialized behind that lock either
+    // lands in its wait or precedes a check that sees the store —
+    // the signal cannot be missed.
+    {
+        let _timers = state.timers.lock().expect("detached timers poisoned");
+        state.timer_wake.notify_one();
+    }
     wake_waiters(state);
     let mut requested = state.retry.lock().expect("retry lock poisoned");
     loop {
@@ -874,6 +908,12 @@ pub(crate) mod tests {
         /// asserted under sustained refusal.
         pub(crate) fn pacer_attempts(&self) -> u32 {
             self.0.pacer_attempts.load(Ordering::SeqCst)
+        }
+
+        /// How many timer spawn attempts this backlog has made, so a
+        /// paced claim cadence can be asserted under sustained refusal.
+        pub(crate) fn timer_attempts(&self) -> u32 {
+            self.0.timer_attempts.load(Ordering::SeqCst)
         }
 
         /// How many deferred arm retries are parked on this backlog.
@@ -1072,9 +1112,12 @@ pub(crate) mod tests {
         // Every scheduler, pacer, and timer spawn is refused for as
         // long as the outage lasts. The parked wait must not spin the
         // executor with immediate retries: each failed arm defers the
-        // next attempt behind a deadline, so spawn attempts stay
-        // bounded while the refusal persists — and once spawns are
-        // allowed again the wait recovers with no second request.
+        // next attempt behind a deadline, and a re-poll before that
+        // deadline spends nothing — wakes can only ever turn into one
+        // attempt round per interval, not one per poll. Once spawns
+        // are allowed again the next activity on the backlog re-drives
+        // the wait: an enqueue's own scheduler start reports `live`
+        // and wakes it.
         let isolated = isolate();
         isolated.refuse_scheduler_spawns(u32::MAX);
         isolated.refuse_pacer_spawns(u32::MAX);
@@ -1084,12 +1127,20 @@ pub(crate) mod tests {
         tokio::pin!(warmed);
         let driver = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let before = isolated.pacer_attempts();
+            let pacers_before = isolated.pacer_attempts();
+            let timers_before = isolated.timer_attempts();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let attempts = isolated.pacer_attempts() - before;
+            let pacers = isolated.pacer_attempts() - pacers_before;
+            let timers = isolated.timer_attempts() - timers_before;
             assert!(
-                attempts <= 25,
-                "ungated pacer retries: {attempts} attempts in 300ms"
+                pacers <= 25,
+                "ungated pacer retries: {pacers} attempts in 300ms"
+            );
+            // One timer claim attempt per interval is the ceiling —
+            // the deadline cadence itself.
+            assert!(
+                timers <= 7,
+                "ungated timer retries: {timers} attempts in 300ms"
             );
             assert_eq!(
                 isolated.parked_timers(),
@@ -1099,6 +1150,20 @@ pub(crate) mod tests {
             isolated.refuse_scheduler_spawns(0);
             isolated.refuse_pacer_spawns(0);
             isolated.refuse_timer_spawns(0);
+            // Recovery is driven by the next backlog activity: this
+            // enqueue starts the scheduler, whose `live` report wakes
+            // the parked wait.
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = ran.clone();
+            run_detached(move || flag.store(true, Ordering::SeqCst));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ran.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the recovery enqueue never drained"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         };
         let (warmed, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(warmed, driver)
@@ -1178,9 +1243,12 @@ pub(crate) mod tests {
         // A parked wait keeps exactly one waiter registration across
         // re-polls, and cancellation or dropping the future withdraws
         // it — sustained refusal must not grow a stale-waker backlog.
+        // The timer is refused too: left free it could take the
+        // scheduler claim in place and resolve the wait mid-test.
         let isolated = isolate();
         isolated.refuse_scheduler_spawns(u32::MAX);
         isolated.refuse_pacer_spawns(u32::MAX);
+        isolated.refuse_timer_spawns(u32::MAX);
         let cancel = tokio_util::sync::CancellationToken::new();
         let waker = futures_util::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
@@ -1433,5 +1501,188 @@ pub(crate) mod tests {
             std::thread::yield_now();
         }
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_released_scheduler_claim_wakes_the_sleeping_timer_to_take_over() {
+        // A scheduler spawn claimed but not yet resolved keeps the
+        // timer from taking its claim over. Once the last warm-up
+        // waiter leaves, the timer falls asleep on an empty deadline
+        // queue — and the resolving scheduler spawn's failure must
+        // still reach it: with every other spawn refused, the sleeping
+        // timer is the only thread left to claim the freed slot in
+        // place and drain queued cleanup.
+        let isolated = isolate();
+        let state = isolated.0;
+        state.scheduler.store(true, Ordering::SeqCst);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        {
+            let mut wait = Box::pin(warm(&cancel));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            // The failed arm deferred behind a deadline and started
+            // the timer — the only thread this outage allows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !state.timer.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the timer never started"
+                );
+                std::thread::yield_now();
+            }
+            // Cancelling the last waiter empties the deadline queue:
+            // the timer re-parks on `timer_wake` with nothing left to
+            // service.
+            cancel.cancel();
+            match wait.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(crate::api::Error::Cancelled)) => {}
+                other => panic!("expected cancellation, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            isolated.parked_timers(),
+            0,
+            "the cancelled wait left a deferred retry behind"
+        );
+        // Cleanup lands while the scheduler spawn is still in flight
+        // and every other spawn is refused.
+        isolated.refuse_next_spawns(u32::MAX);
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        run_detached(move || flag.store(true, Ordering::SeqCst));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "the job ran in place when no worker could start"
+        );
+        // The in-flight scheduler spawn now fails: its release must
+        // wake the sleeping timer, which takes the freed claim in
+        // place and drains the backlog.
+        release_scheduler_claim(state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queued cleanup was stranded with a sleeping timer"
+            );
+            std::thread::yield_now();
+        }
+        assert!(state.live.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn the_timer_retires_once_the_scheduler_reports_live() {
+        // A scheduler spawn claimed but not yet resolved keeps the
+        // timer from taking its claim over — it stays a timer until
+        // `live`. Once the scheduler reports in, every deferred arm is
+        // moot: the timer must retire and release its claim exactly
+        // once instead of parking on an empty queue with a slot held.
+        let isolated = isolate();
+        let state = isolated.0;
+        state.scheduler.store(true, Ordering::SeqCst);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut wait = Box::pin(warm(&cancel));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        // The failed arm deferred behind a deadline and started the
+        // timer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !state.timer.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer never started"
+            );
+            std::thread::yield_now();
+        }
+        // The in-flight scheduler spawn resolves: the scheduler
+        // reports `live`, which must reach the timer even while it is
+        // parked in its condvar wait.
+        std::thread::spawn(move || super::scheduler(state));
+        while !state.live.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the scheduler never reported live"
+            );
+            std::thread::yield_now();
+        }
+        match wait.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            other => panic!("expected warm-up to resolve on live, got {other:?}"),
+        }
+        while state.timer.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer kept its claim after the scheduler went live"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[tokio::test]
+    async fn sustained_timer_refusals_stay_on_the_paced_cadence() {
+        // Every spawn is refused for the whole outage. The parked wait
+        // defers its arm behind one deadline and attempts the timer
+        // claim inside the same round — then spends nothing: re-polls
+        // before the deadline issue no spawn attempt at all, so a
+        // sustained refusal cannot loop the executor on refused
+        // thread creations. The next due poll spends exactly one more
+        // paced round, and cancellation during the outage resolves
+        // the wait and withdraws its registration.
+        let isolated = isolate();
+        let state = isolated.0;
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        isolated.refuse_timer_spawns(u32::MAX);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut wait = Box::pin(warm(&cancel));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        // The first arm round already spent its paced attempts.
+        let timers_before = isolated.timer_attempts();
+        let pacers_before = isolated.pacer_attempts();
+        for _ in 0..16 {
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            isolated.timer_attempts(),
+            timers_before,
+            "a not-due poll spent a timer spawn attempt"
+        );
+        assert_eq!(
+            isolated.pacer_attempts(),
+            pacers_before,
+            "a not-due poll spent a pacer spawn attempt"
+        );
+        // Past the deadline, one poll spends exactly one more paced
+        // round — one timer claim attempt alongside the arm.
+        std::thread::sleep(super::SPAWN_RETRY_DELAY + std::time::Duration::from_millis(10));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            isolated.timer_attempts() - timers_before,
+            1,
+            "a due poll did not spend exactly one timer claim attempt"
+        );
+        // Cancellation during the outage resolves the wait — and
+        // drops its deferred registration without leaking the claim.
+        cancel.cancel();
+        match wait.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(crate::api::Error::Cancelled)) => {}
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+        drop(wait);
+        assert_eq!(
+            isolated.parked_timers(),
+            0,
+            "a cancelled wait left its deferred retry registered"
+        );
+        assert!(
+            !state.timer.load(Ordering::SeqCst),
+            "a refused timer attempt left the claim held"
+        );
     }
 }
