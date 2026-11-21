@@ -901,50 +901,6 @@ pub enum Error {
     Cancelled,
 }
 
-/// `Debug` is a diagnostic projection, not a payload dump. The provider
-/// `code`, `message` and `raw` are redacted because rejection bodies can
-/// echo credentials, prompts or account identifiers; `code` is copied
-/// verbatim from the upstream `error.type`/`error.code` field, so it is not
-/// trusted to be a bounded enum. `HttpResponse` redacts its body for the
-/// same reason. Callers that need the payload match on the `Provider`
-/// fields (or use `Display`), which stays explicit.
-impl fmt::Debug for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
-            Error::Provider {
-                status,
-                code,
-                retry,
-                raw,
-                failure_class,
-                retry_after_ms,
-                ..
-            } => f
-                .debug_struct("Provider")
-                .field("status", status)
-                .field("code", &code.as_ref().map(|_| "<redacted>"))
-                .field("message", &"<redacted>")
-                .field("retry", retry)
-                .field("raw", &raw.as_ref().map(|_| "<redacted>"))
-                .field("failure_class", failure_class)
-                .field("retry_after_ms", retry_after_ms)
-                .finish(),
-            Error::Unsupported(message) => f.debug_tuple("Unsupported").field(message).finish(),
-            Error::Conversion { report } => f
-                .debug_struct("Conversion")
-                .field("report", report)
-                .finish(),
-            Error::Credential(message) => f.debug_tuple("Credential").field(message).finish(),
-            Error::Protocol(message) => f.debug_tuple("Protocol").field(message).finish(),
-            Error::UpstreamProtocol(message) => {
-                f.debug_tuple("UpstreamProtocol").field(message).finish()
-            }
-            Error::Cancelled => f.write_str("Cancelled"),
-        }
-    }
-}
-
 impl Error {
     /// Build a provider error, deriving the structured refusal metadata
     /// from the status, code, message, body and response headers.
@@ -1074,6 +1030,50 @@ impl Error {
             | Error::Conversion { .. }
             | Error::Credential(_)
             | Error::Protocol(_) => None,
+        }
+    }
+}
+
+/// `Debug` is a diagnostic projection, not a payload dump. The provider
+/// `code`, `message` and `raw` are redacted because rejection bodies can
+/// echo credentials, prompts or account identifiers; `code` is copied
+/// verbatim from the upstream `error.type`/`error.code` field, so it is not
+/// trusted to be a bounded enum. `HttpResponse` redacts its body for the
+/// same reason. Callers that need the payload match on the `Provider`
+/// fields (or use `Display`), which stays explicit.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
+            Error::Provider {
+                status,
+                code,
+                retry,
+                raw,
+                failure_class,
+                retry_after_ms,
+                ..
+            } => f
+                .debug_struct("Provider")
+                .field("status", status)
+                .field("code", &code.as_ref().map(|_| "<redacted>"))
+                .field("message", &"<redacted>")
+                .field("retry", retry)
+                .field("raw", &raw.as_ref().map(|_| "<redacted>"))
+                .field("failure_class", failure_class)
+                .field("retry_after_ms", retry_after_ms)
+                .finish(),
+            Error::Unsupported(message) => f.debug_tuple("Unsupported").field(message).finish(),
+            Error::Conversion { report } => f
+                .debug_struct("Conversion")
+                .field("report", report)
+                .finish(),
+            Error::Credential(message) => f.debug_tuple("Credential").field(message).finish(),
+            Error::Protocol(message) => f.debug_tuple("Protocol").field(message).finish(),
+            Error::UpstreamProtocol(message) => {
+                f.debug_tuple("UpstreamProtocol").field(message).finish()
+            }
+            Error::Cancelled => f.write_str("Cancelled"),
         }
     }
 }

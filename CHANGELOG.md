@@ -84,8 +84,10 @@ All notable changes to `a4mp` are recorded here. Versions follow
   Anthropic, Gemini and Responses decoders.
 - `SseDecoder::feed` drains complete frames before applying the 8 MiB
   frame cap, so one large transport chunk of many small frames decodes
-  normally. A residual oversized frame is now `Error::UpstreamProtocol`
-  (retry-unsafe) rather than a retry-safe local protocol error.
+  normally. The cap now binds each individual event: both a residual
+  unterminated frame and one complete frame above the cap are
+  `Error::UpstreamProtocol` (retry-unsafe) rather than a retry-safe local
+  protocol error or an accepted multi-megabyte event.
 - `Error`'s manual `Debug` projection redacts the provider `code`,
   `message` and raw response body; the code is copied verbatim from the
   upstream `error.type`/`error.code` field, so it is not trusted to be a
