@@ -718,6 +718,95 @@ async fn job_state_maps_lifecycle_and_fetches_output() {
     ));
 }
 
+struct StubEffects;
+
+#[async_trait::async_trait]
+impl EffectHost for StubEffects {
+    async fn read_resource(
+        &self,
+        resource: &mut ResourceRef,
+        _ctrl: &RequestControl,
+    ) -> Result<bytes::Bytes, Error> {
+        assert_eq!(resource.id, "res-1");
+        resource.media_type = Some("image/png".into());
+        Ok(bytes::Bytes::from_static(b"\x89PNG"))
+    }
+}
+
+#[tokio::test]
+async fn submit_job_resolves_media_resources_before_encoding() {
+    // A host-backed media resource must be resolved through the effect
+    // port before the batch row is encoded — the same request works
+    // through chat, so the batch path must not reject it as unresolved.
+    let t = MockTransport::new();
+    t.push(Response::Json(
+        200,
+        json!({"id": "file-9", "purpose": "batch"}),
+    ));
+    t.push(Response::Json(
+        200,
+        json!({"id": "batch_7", "object": "batch", "status": "validating",
+               "endpoint": "/v1/responses"}),
+    ));
+    let a = responses_adapter(t.clone()).with_effects(Arc::new(StubEffects));
+
+    let mut req = ChatRequest {
+        model: "vendor-model".into(),
+        ..Default::default()
+    };
+    req.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentPart::Media {
+            kind: MediaKind::Image,
+            source: MediaSource::Resource("res-1".into()),
+            detail: None,
+        }],
+    });
+    a.submit_job(JobOperation::Chat(req), &RequestControl::default())
+        .await
+        .unwrap();
+
+    // The uploaded JSONL carries the resolved inline image — a data
+    // URL, not the raw resource id.
+    let upload = &t.recorded()[0];
+    assert_eq!(upload.url.path(), "/v1/files");
+    let body = String::from_utf8_lossy(&upload.body).into_owned();
+    assert!(body.contains("data:image/png;base64,"), "{body}");
+    assert!(!body.contains("res-1"), "{body}");
+}
+
+#[tokio::test]
+async fn job_state_completed_surfaces_error_file_rows() {
+    // OpenAI writes request-level failures to `error_file_id` while the
+    // batch itself ends `completed`. The failed submitted row must be
+    // surfaced — not reported as a success with no output or error.
+    let t = MockTransport::new();
+    t.push(Response::Json(
+        200,
+        json!({"id":"batch_7","status":"completed","error_file_id":"file-err"}),
+    ));
+    t.push(Response::Text(
+        200,
+        "{\"custom_id\":\"a4mp-0\",\"response\":null,\"error\":{\"code\":\"invalid_request\",\"message\":\"reasoning block rejected\"}}\n",
+    ));
+    let a = adapter(t.clone());
+    match a
+        .job_state(&handle("batch_7"), &RequestControl::default())
+        .await
+        .unwrap()
+    {
+        JobState::Failed { code, message } => {
+            assert_eq!(code.as_deref(), Some("invalid_request"));
+            assert_eq!(message, "reasoning block rejected");
+        }
+        other => panic!("expected Failed for the error-file row, got {other:?}"),
+    }
+    // The error file was fetched through /files/{id}/content.
+    let fetch = &t.recorded()[1];
+    assert_eq!(fetch.url.path(), "/v1/files/file-err/content");
+    assert_eq!(fetch.method, http::Method::GET);
+}
+
 #[tokio::test]
 async fn job_state_failed_surfaces_batch_errors() {
     let t = MockTransport::new();

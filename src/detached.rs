@@ -4,12 +4,14 @@
 //! resources; running it inside `poll_next` or teardown would stall
 //! the executor. [`run_detached`] hands such jobs to a worker thread
 //! instead. When a worker cannot be spawned the job waits parked in
-//! the backlog for the worker that can — and a scheduler thread that
-//! was started with the backlog, before any refusal could happen,
-//! keeps pacing spawn attempts, so a transient refusal (a momentary
-//! thread or file-descriptor shortage) does not leave the backlog
-//! waiting for the next caller. The fallback is never to run the job —
-//! or the blocking destructor it captured — in place.
+//! the backlog for the worker that can — and a scheduler thread keeps
+//! pacing spawn attempts, so a transient refusal (a momentary thread
+//! or file-descriptor shortage) does not leave the backlog waiting for
+//! the next caller. [`warm`] starts that scheduler as soon as a
+//! resource that will need cleanup is created — while thread capacity
+//! is still healthy — so a shortage at cleanup time finds the pacer
+//! already running. The fallback is never to run the job — or the
+//! blocking destructor it captured — in place.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +45,9 @@ struct Detached {
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
     refuse_spawns: std::sync::atomic::AtomicU32,
+    /// Test seam: refuse the next N scheduler spawns on this backlog.
+    #[cfg(test)]
+    refuse_scheduler_spawns: std::sync::atomic::AtomicU32,
 }
 
 impl Detached {
@@ -55,6 +60,8 @@ impl Detached {
             scheduler: AtomicBool::new(false),
             #[cfg(test)]
             refuse_spawns: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            refuse_scheduler_spawns: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -72,6 +79,16 @@ fn state() -> &'static Detached {
 /// blocking destructor must never run inside `poll_next`.
 pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
     run_detached_in(selected_state(), job);
+}
+
+/// Start the backlog's scheduler *before* cleanup is queued. Called
+/// when a resource that will park a detached job later (a normalized
+/// stream, a client process session) is created — thread capacity is
+/// normally healthy at that point, so by the time a shortage refuses
+/// the drainer spawn the pacer is already running and observing the
+/// recovery on its own.
+pub(crate) fn warm() {
+    ensure_scheduler(selected_state());
 }
 
 fn run_detached_in(state: &'static Detached, job: impl FnOnce() + Send + 'static) {
@@ -103,14 +120,22 @@ fn selected_state() -> &'static Detached {
     state()
 }
 
-/// Start the persistent scheduler thread if it is not running. Spawned
-/// alongside the backlog's first job — while capacity is normally
-/// plentiful — it outlives the transient shortage it paces. Its own
-/// spawn is re-attempted on every enqueue and every refusal until one
-/// lands; only a process that can never make another thread stays
-/// unscheduled.
+/// Start the persistent scheduler thread if it is not running. Called
+/// by [`warm`] at resource creation — while capacity is normally
+/// plentiful — and re-attempted on every enqueue and every refusal
+/// until one lands; only a process that can never make another thread
+/// stays unscheduled.
 fn ensure_scheduler(state: &'static Detached) {
     if state.scheduler.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(test)]
+    if state
+        .refuse_scheduler_spawns
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        state.scheduler.store(false, Ordering::SeqCst);
         return;
     }
     if std::thread::Builder::new()
@@ -284,6 +309,14 @@ pub(crate) mod tests {
         pub(crate) fn refuse_next_spawns(&self, count: u32) {
             self.0.refuse_spawns.store(count, Ordering::SeqCst);
         }
+
+        /// Refuse the next `count` scheduler spawns on this backlog
+        /// only, so a refused cold start is exercised too.
+        pub(crate) fn refuse_scheduler_spawns(&self, count: u32) {
+            self.0
+                .refuse_scheduler_spawns
+                .store(count, Ordering::SeqCst);
+        }
     }
 
     impl Drop for Isolated {
@@ -351,6 +384,33 @@ pub(crate) mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the parked job never ran after repeated refusals"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_refused_scheduler_start_recovers_via_the_enqueue_retry() {
+        // Cold-start exhaustion can refuse the scheduler's own spawn
+        // alongside the drainer's. The enqueue path re-attempts the
+        // scheduler spawn on the refusal signal, so once transient
+        // capacity returns the pacer exists and the parked job drains —
+        // no unrelated later enqueue required.
+        let isolated = isolate();
+        isolated.refuse_scheduler_spawns(1);
+        isolated.refuse_next_spawns(2);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        run_detached(move || flag.store(true, Ordering::SeqCst));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "the job ran in place when no worker could start"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked job never ran after a refused scheduler start"
             );
             std::thread::yield_now();
         }

@@ -36,6 +36,11 @@ pub struct SseDecoder {
     /// incomplete (a `\r` that may pair into CRLF, or a terminator at
     /// the buffer tail whose blank-line check could not run).
     scan: usize,
+    /// The last frame drained ended on a bare CR at the buffer tail:
+    /// an LF opening the next feed pairs with that CR into one CRLF
+    /// line break (WHATWG), so it is consumed as the same break rather
+    /// than starting a new line.
+    tail_cr: bool,
     /// Frames decoded before a cap violation, queued for the driver so
     /// valid progress reaches the caller before the error does.
     pending: Vec<SseEvent>,
@@ -57,6 +62,19 @@ impl SseDecoder {
     /// dispatch, so they are `Error::UpstreamProtocol` (retry-unsafe): the
     /// provider may already have billed the stream.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, Error> {
+        // A frame drained on a bare CR at the buffer tail pairs an LF
+        // opening this chunk into the same line break; consume it here
+        // instead of letting it start a phantom line.
+        let bytes = if self.tail_cr && !bytes.is_empty() {
+            self.tail_cr = false;
+            if bytes[0] == b'\n' {
+                &bytes[1..]
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         // Parse frames in place and drain once at the end. Draining per
@@ -93,6 +111,10 @@ impl SseDecoder {
             }
         }
         if consumed > 0 {
+            // A frame drained exactly on a trailing bare CR leaves its
+            // line break unresolved: the next feed's leading LF may
+            // still pair into the CRLF.
+            self.tail_cr = consumed == self.buf.len() && self.buf[consumed - 1] == b'\r';
             self.buf.drain(..consumed);
             resume -= consumed;
         }
@@ -164,8 +186,11 @@ impl SseDecoder {
 /// `frame_end` excludes both terminators — or `(None, resume)` where
 /// `resume` is where scanning may safely restart next feed: the
 /// earliest unproven terminator lookahead, or `buf.len()` when none was
-/// seen. With `eof`, no lookahead is unproven: a trailing `\r` is a
-/// complete bare-CR terminator.
+/// seen. A bare CR that closes the blank line completes the frame even
+/// at the buffer tail — a following LF only lengthens that same break,
+/// never un-completes it. The remaining unproven lookahead is a lone
+/// `\r` at the tail ending the *current* line: mid-stream it may still
+/// pair into CRLF; with `eof` it is a complete bare-CR terminator.
 fn find_frame_end(buf: &[u8], from: usize, eof: bool) -> (Option<(usize, usize)>, usize) {
     let mut i = from;
     while i < buf.len() {
@@ -197,14 +222,11 @@ fn find_frame_end(buf: &[u8], from: usize, eof: bool) -> (Option<(usize, usize)>
         }
         let next = match buf[line_end] {
             b'\n' => Some(line_end + 1),
-            b'\r' if line_end + 1 >= buf.len() => {
-                if eof {
-                    Some(line_end + 1)
-                } else {
-                    return (None, i);
-                }
-            }
-            b'\r' if buf[line_end + 1] == b'\n' => Some(line_end + 2),
+            // A CR closing the blank line completes the frame now:
+            // whether it stands alone or pairs into a CRLF on the next
+            // feed, the break — and the event — is finished either way.
+            // `feed` consumes a following LF as the same break.
+            b'\r' if line_end + 1 < buf.len() && buf[line_end + 1] == b'\n' => Some(line_end + 2),
             b'\r' => Some(line_end + 1),
             _ => None,
         };

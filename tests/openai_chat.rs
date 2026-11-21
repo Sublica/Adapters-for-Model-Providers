@@ -5,9 +5,11 @@
 mod common;
 
 use std::sync::Arc;
+use std::task::Poll;
 
 use a4mp::*;
 use common::{MockTransport, Response, body_json, collect};
+use futures_core::Stream;
 use serde_json::json;
 
 fn adapter(transport: MockTransport) -> OpenAiAdapter {
@@ -482,35 +484,41 @@ fn sse_decoder_handles_crlf_and_split_frames() {
 fn sse_decoder_handles_cr_separators_and_split_terminators() {
     // WHATWG framing: LF, CRLF and a bare CR are all line
     // terminators, so two bare carriage returns close a frame just
-    // like `\n\n`. A trailing `\r` is unproven lookahead — it may pair
-    // with an `\n` next feed — so the second frame here waits for the
-    // following bytes.
+    // like `\n\n`. A bare CR closing the blank line dispatches at once
+    // — a following LF only lengthens the same break — so a complete
+    // frame never waits for the next byte or EOF.
     let mut dec = SseDecoder::new();
     let ev = dec.feed(b"data: a\r\rdata: b\r\r").unwrap();
-    assert_eq!(ev.len(), 1);
+    assert_eq!(ev.len(), 2);
     assert_eq!(ev[0].data, "a");
-    let ev = dec.feed(b"x").unwrap();
-    assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].data, "b");
+    assert_eq!(ev[1].data, "b");
+    // The tail CR pairs a leading LF into the same line break: it is
+    // consumed, not parsed as a new line.
+    assert!(dec.feed(b"\ndata: x").unwrap().is_empty());
+    match dec.finish() {
+        Err(e @ Error::UpstreamProtocol(_)) => {
+            assert_eq!(e.interrupt_cause(), Some(InterruptCause::TruncatedFrame));
+        }
+        other => panic!("expected a truncation error, got {other:?}"),
+    }
 
-    // `\r` + `\r` across a feed boundary: the first CR is the line
-    // terminator, the second — once the next byte proves it bare —
-    // the blank line.
+    // `\r` + `\r` across a feed boundary: the second CR closes the
+    // blank line and the frame dispatches immediately.
     let mut dec = SseDecoder::new();
     assert!(dec.feed(b"data: a\r").unwrap().is_empty());
-    assert!(dec.feed(b"\r").unwrap().is_empty());
-    let ev = dec.feed(b"x").unwrap();
+    let ev = dec.feed(b"\r").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data, "a");
 
     // The same ambiguity resolved as CRLF: `\r` at a chunk end pairs
-    // with the `\n` that arrives next feed.
+    // with the `\n` that arrives next feed, then the closing CR
+    // dispatches — its own LF pair is consumed on the next feed.
     let mut dec = SseDecoder::new();
     assert!(dec.feed(b"data: a\r").unwrap().is_empty());
-    assert!(dec.feed(b"\n\r").unwrap().is_empty());
-    let ev = dec.feed(b"\n").unwrap();
+    let ev = dec.feed(b"\n\r").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data, "a");
+    assert!(dec.feed(b"\n").unwrap().is_empty());
 
     // Mixed terminators inside one frame.
     let mut dec = SseDecoder::new();
@@ -519,13 +527,13 @@ fn sse_decoder_handles_cr_separators_and_split_terminators() {
     assert_eq!(ev[0].data, "x\ny");
 
     // The reviewer's case: `data: [DONE]` closed by two bare carriage
-    // returns is a complete frame — it dispatches at EOF instead of
-    // being rejected as a truncated residual.
+    // returns is a complete frame — it dispatches at feed time, not
+    // just at EOF.
     let mut dec = SseDecoder::new();
-    assert!(dec.feed(b"data: [DONE]\r\r").unwrap().is_empty());
-    let ev = dec.finish().unwrap();
+    let ev = dec.feed(b"data: [DONE]\r\r").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data, "[DONE]");
+    assert!(dec.finish().unwrap().is_empty());
 
     // A single `data: a\r` at EOF is an unterminated line —
     // event-bearing residue that still reports truncation.
@@ -569,11 +577,12 @@ fn sse_decoder_bounds_residual_frame_memory_after_draining_frames() {
     assert_eq!(events[0].data, "x");
     assert!(dec.finish().unwrap().is_empty());
 
-    // A separator split across three feeds still frames correctly; the
-    // scan cursor backs up to the incomplete `\n` lookahead.
+    // A separator split across three feeds still frames correctly. The
+    // bare CR closing the blank line dispatches `a` at once; the
+    // pairing LF on the next feed is consumed as the same break.
     let mut dec = SseDecoder::new();
-    assert!(dec.feed(b"data: a\r\n\r").unwrap().is_empty());
-    assert_eq!(dec.feed(b"\ndata: b\n").unwrap().pop().unwrap().data, "a");
+    assert_eq!(dec.feed(b"data: a\r\n\r").unwrap().pop().unwrap().data, "a");
+    assert!(dec.feed(b"\ndata: b\n").unwrap().is_empty());
     assert_eq!(dec.feed(b"\n").unwrap().pop().unwrap().data, "b");
     assert_eq!(dec.feed(b"data: c\n\n").unwrap().pop().unwrap().data, "c");
 }
@@ -623,14 +632,15 @@ fn sse_decoder_cap_is_consistent_across_split_separators() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data.len(), max - 6);
 
-    // `\n\r\n` split three ways across feeds.
+    // `\n\r\n` split three ways across feeds: the closing CR already
+    // completes the frame; its LF pair is consumed on the next feed.
     let mut dec = SseDecoder::new();
     assert!(dec.feed(&frame).unwrap().is_empty());
     assert!(dec.feed(b"\n").unwrap().is_empty());
-    assert!(dec.feed(b"\r").unwrap().is_empty());
-    let ev = dec.feed(b"\n").unwrap();
+    let ev = dec.feed(b"\r").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data.len(), max - 6);
+    assert!(dec.feed(b"\n").unwrap().is_empty());
 
     // `\r\n\r\n` split after the leading `\r`: the trailing CR is
     // ambiguous separator lookahead, not over-cap payload.
@@ -647,10 +657,10 @@ fn sse_decoder_cap_is_consistent_across_split_separators() {
     assert!(dec.feed(&frame).unwrap().is_empty());
     assert!(dec.feed(b"\r").unwrap().is_empty());
     assert!(dec.feed(b"\n").unwrap().is_empty());
-    assert!(dec.feed(b"\r").unwrap().is_empty());
-    let ev = dec.feed(b"\n").unwrap();
+    let ev = dec.feed(b"\r").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data.len(), max - 6);
+    assert!(dec.feed(b"\n").unwrap().is_empty());
 }
 
 #[test]
@@ -673,4 +683,49 @@ fn sse_decoder_delivers_valid_frames_before_a_cap_violation() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].data, "small");
     assert!(dec.take_pending().is_empty());
+}
+
+#[test]
+fn a_cr_closed_frame_delivers_before_a_transport_error() {
+    // The reviewer's stall: a chunk ending in a bare-CR blank line used
+    // to hold the complete frame hostage — an open connection left the
+    // caller waiting, and a following transport error discarded the
+    // frame entirely. The frame must now dispatch on arrival, so its
+    // events reach the caller before the error does.
+    let mut sent = false;
+    let body: DynStream<'static, bytes::Bytes> =
+        Box::pin(futures_util::stream::poll_fn(move |_| {
+            if sent {
+                return Poll::Ready(Some(Err(Error::Transport(TransportError::Io(
+                    "connection reset".into(),
+                )))));
+            }
+            sent = true;
+            Poll::Ready(Some(Ok(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\r\r",
+            ))))
+        }));
+    let mut stream = EventStream::new(
+        body,
+        Box::new(protocols::openai_chat::ChatStreamDecoder::new()),
+    );
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    // The decoder opens the text part, then delivers the delta — both
+    // from the frame that used to stay buffered.
+    match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Ok(StreamEvent::PartStarted { .. }))) => {}
+        other => panic!("the CR-closed frame was not dispatched on arrival: {other:?}"),
+    }
+    match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Ok(StreamEvent::TextDelta { text, .. }))) => {
+            assert_eq!(text, "Hi");
+        }
+        other => panic!("the CR-closed frame's delta was not delivered: {other:?}"),
+    }
+    match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Err(_))) => {}
+        other => panic!("expected the transport error after the frame: {other:?}"),
+    }
 }

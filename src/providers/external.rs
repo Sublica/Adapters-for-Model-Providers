@@ -1089,7 +1089,7 @@ struct ExitWait {
 /// can be collected at all, so the spawn result is reported back.
 fn spawn_exit_wait(job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(test)]
-    if tests::EXIT_SPAWN_DISABLED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if tests::take_exit_spawn_disabled() {
         return Err(std::io::Error::other("exit wait spawn refused by test"));
     }
     std::thread::Builder::new()
@@ -1153,6 +1153,10 @@ impl ProcessSession {
         cancel: CancellationToken,
     ) -> Self {
         let terminator = process.terminator();
+        // The session will park a reaper job on the detached backlog at
+        // exit — start the scheduler now, while capacity is healthy, so
+        // a shortage at cleanup finds it already running.
+        crate::detached::warm();
         Self {
             framing: protocol.framing(),
             process: Some(Arc::new(std::sync::Mutex::new(process))),
@@ -1537,19 +1541,25 @@ impl ProcessSession {
     #[allow(unreachable_patterns)] // reachable only to downstream crates (non_exhaustive enums)
     fn on_eof(&mut self) {
         self.eof = true;
-        match self.framing {
-            ClientFraming::Lines => {
-                if let Some(frame) = self.framer.finish() {
-                    self.decode_frame(&frame);
+        if !self.terminated && self.terminal.is_none() {
+            // A held terminal already ended decode: bytes the framer
+            // retained past it are pipe drain, not a trailing frame —
+            // decoding a post-terminal fragment would fail and abort a
+            // child that already succeeded.
+            match self.framing {
+                ClientFraming::Lines => {
+                    if let Some(frame) = self.framer.finish() {
+                        self.decode_frame(&frame);
+                    }
                 }
-            }
-            ClientFraming::Whole => {
-                let whole = std::mem::take(&mut self.whole);
-                if !whole.is_empty() {
-                    self.decode_frame(&whole);
+                ClientFraming::Whole => {
+                    let whole = std::mem::take(&mut self.whole);
+                    if !whole.is_empty() {
+                        self.decode_frame(&whole);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         self.start_exit_wait();
     }
@@ -1918,7 +1928,6 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Result<Output
 mod tests {
     use std::collections::VecDeque;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
@@ -1926,10 +1935,22 @@ mod tests {
 
     use super::*;
 
-    /// One-shot refusal of the next exit-worker spawn: the first
-    /// attempt reports failure, then the flag clears so the suite is
-    /// undisturbed.
-    pub(super) static EXIT_SPAWN_DISABLED: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        /// One-shot refusal of the next exit-worker spawn — per
+        /// polling thread, so a refusal armed by one test can never be
+        /// consumed by a parallel test's session.
+        static EXIT_SPAWN_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Arm the refusal on the calling thread.
+    fn arm_exit_spawn_disabled() {
+        EXIT_SPAWN_DISABLED.with(|c| c.set(true));
+    }
+
+    /// Consume the armed refusal, if any, on the calling thread.
+    pub(super) fn take_exit_spawn_disabled() -> bool {
+        EXIT_SPAWN_DISABLED.with(|c| c.replace(false))
+    }
 
     /// Shared counters for the stub process lifecycle.
     #[derive(Default)]
@@ -2018,7 +2039,7 @@ mod tests {
             Arc::new(JsonLinesProtocol::new("stub", "", "stub")),
             CancellationToken::new(),
         );
-        EXIT_SPAWN_DISABLED.store(true, Ordering::SeqCst);
+        arm_exit_spawn_disabled();
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -2044,5 +2065,64 @@ mod tests {
             || *handle.waits.lock().unwrap() == 1,
             "the child was never reaped after the spawn failure",
         );
+    }
+
+    #[test]
+    fn a_post_terminal_fragment_is_drained_not_decoded_at_eof() {
+        // One chunk carries a complete `done` line followed by an
+        // unterminated `{`. The framer retains the fragment; at EOF it
+        // must be consumed as pipe drain — decoding it would raise a
+        // protocol error and abort a child that already succeeded.
+        let process = StubProcess {
+            handle: Arc::new(StubHandle::default()),
+            chunks: VecDeque::from(vec![bytes::Bytes::from_static(b"{\"type\":\"done\"}\n{")]),
+            exit: 0,
+        };
+        let handle = process.handle.clone();
+        let mut session = ProcessSession::new(
+            Box::new(process),
+            Arc::new(JsonLinesProtocol::new("stub", "", "stub")),
+            CancellationToken::new(),
+        );
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // The `done` object's unclaimed fields still deliver.
+        assert!(matches!(
+            Pin::new(&mut session).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(StreamEvent::Native { .. })))
+        ));
+        // The fragment stays buffered while output drains and the exit
+        // status is collected — the held terminal is then released.
+        let mut got_finished = false;
+        for _ in 0..50 {
+            match Pin::new(&mut session).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(StreamEvent::Finished { .. }))) => {
+                    got_finished = true;
+                    break;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    panic!("post-terminal fragment surfaced as an error: {e:?}")
+                }
+                Poll::Ready(Some(_)) | Poll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Poll::Ready(None) => break,
+            }
+        }
+        assert!(
+            got_finished,
+            "the held Finished was never released after the exit status"
+        );
+        assert_eq!(
+            *handle.terminates.lock().unwrap(),
+            0,
+            "a successful child was terminated over a post-terminal fragment"
+        );
+        assert_eq!(*handle.waits.lock().unwrap(), 1);
+        assert!(matches!(
+            Pin::new(&mut session).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }

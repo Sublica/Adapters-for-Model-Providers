@@ -48,6 +48,10 @@ pub struct NormalizedStream {
 
 impl NormalizedStream {
     pub fn new(inner: DynStream<'static, StreamEvent>) -> Self {
+        // The stream will park its release job on the detached backlog
+        // at completion — start the scheduler now, while capacity is
+        // healthy, so a shortage at cleanup finds it already running.
+        crate::detached::warm();
         Self {
             inner: Some(inner),
             open_tool_calls: BTreeSet::new(),

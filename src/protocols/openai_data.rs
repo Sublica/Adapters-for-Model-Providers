@@ -229,6 +229,9 @@ pub struct BatchInfo {
     pub id: String,
     pub status: String,
     pub output_file_id: Option<String>,
+    /// Request-level failures land here, not in `errors`: a completed
+    /// batch can still carry a failed submitted row.
+    pub error_file_id: Option<String>,
     /// `(code, message)` pairs from `errors.data[]`.
     pub errors: Vec<(Option<String>, String)>,
 }
@@ -249,6 +252,7 @@ pub fn decode_batch(body: &[u8]) -> Result<BatchInfo, Error> {
         id: v["id"].as_str().unwrap_or_default().to_owned(),
         status: v["status"].as_str().unwrap_or_default().to_owned(),
         output_file_id: v["output_file_id"].as_str().map(str::to_owned),
+        error_file_id: v["error_file_id"].as_str().map(str::to_owned),
         errors,
     })
 }

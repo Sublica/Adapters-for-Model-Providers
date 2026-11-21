@@ -237,6 +237,20 @@ impl OpenAiAdapter {
         }
         handle.check_path_id()
     }
+
+    /// `GET /files/{id}/content` — a batch output or error file body.
+    async fn file_content(
+        &self,
+        file_id: &str,
+        headers: &http::HeaderMap,
+        ctrl: &RequestControl,
+    ) -> Result<Vec<u8>, Error> {
+        let mut http = HttpRequest::get(self.target.endpoint(&format!("files/{file_id}/content")));
+        for (k, v) in headers.iter() {
+            http.headers.append(k, v.clone());
+        }
+        self.send_json(http, ctrl).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -449,24 +463,30 @@ impl Adapter for OpenAiAdapter {
     /// carries an explicit `/v1/…` endpoint path plus body.
     async fn submit_job(
         &self,
-        op: JobOperation,
+        mut op: JobOperation,
         ctrl: &RequestControl,
     ) -> Result<JobHandle, Error> {
-        let (endpoint, body) = match &op {
-            JobOperation::Chat(req) => match self.target.protocol {
-                // Batches replay the bound wire format: a Responses
-                // target submits `/v1/responses` payloads — a Chat
-                // Completions encoder would reject native Responses
-                // items (e.g. replayed reasoning blocks) locally.
-                Protocol::OpenAiResponses => (
-                    "/v1/responses".to_owned(),
-                    openai_responses::build_request(req)?,
-                ),
-                _ => (
-                    "/v1/chat/completions".to_owned(),
-                    openai_chat::build_request(req)?,
-                ),
-            },
+        let (endpoint, body) = match &mut op {
+            JobOperation::Chat(req) => {
+                // Media resources resolve before encoding, the same as
+                // a direct chat call — a host-backed image or file is
+                // otherwise rejected as unresolved by either encoder.
+                self.resolve_media(req, ctrl).await?;
+                match self.target.protocol {
+                    // Batches replay the bound wire format: a Responses
+                    // target submits `/v1/responses` payloads — a Chat
+                    // Completions encoder would reject native Responses
+                    // items (e.g. replayed reasoning blocks) locally.
+                    Protocol::OpenAiResponses => (
+                        "/v1/responses".to_owned(),
+                        openai_responses::build_request(req)?,
+                    ),
+                    _ => (
+                        "/v1/chat/completions".to_owned(),
+                        openai_chat::build_request(req)?,
+                    ),
+                }
+            }
             JobOperation::Embed(req) => (
                 "/v1/embeddings".to_owned(),
                 openai_data::build_embed_request(req)?,
@@ -541,14 +561,27 @@ impl Adapter for OpenAiAdapter {
             "validating" => Ok(JobState::Submitted),
             "in_progress" | "finalizing" | "cancelling" => Ok(JobState::Running),
             "completed" => {
+                // A completed batch can still hold a failed submitted
+                // row: OpenAI writes request-level failures to
+                // `error_file_id`, not to the batch status or output
+                // file. Decode it first so a failed row is never
+                // reported as a success without output or error.
+                if let Some(file_id) = &batch.error_file_id {
+                    let body = self.file_content(file_id, &headers, ctrl).await?;
+                    if let Some(row) = openai_data::decode_jsonl(&body)?.into_iter().next() {
+                        let err = &row["error"];
+                        return Ok(JobState::Failed {
+                            code: err["code"].as_str().map(str::to_owned),
+                            message: err["message"]
+                                .as_str()
+                                .unwrap_or("batch request failed")
+                                .to_owned(),
+                        });
+                    }
+                }
                 let mut result = JobResult::default();
                 if let Some(file_id) = &batch.output_file_id {
-                    let mut http =
-                        HttpRequest::get(self.target.endpoint(&format!("files/{file_id}/content")));
-                    for (k, v) in headers.iter() {
-                        http.headers.append(k, v.clone());
-                    }
-                    let body = self.send_json(http, ctrl).await?;
+                    let body = self.file_content(file_id, &headers, ctrl).await?;
                     result.output = Value::Array(openai_data::decode_jsonl(&body)?);
                     result.files.push(RemoteFile {
                         id: file_id.clone(),
