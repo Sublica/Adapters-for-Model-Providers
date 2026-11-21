@@ -1049,6 +1049,7 @@ impl Error {
     /// unsupported operation), so no stream existed to interrupt.
     pub fn interrupt_cause(&self) -> Option<InterruptCause> {
         match self {
+            Error::Transport(TransportError::Cancelled) => Some(InterruptCause::Cancelled),
             Error::Transport(_) => Some(InterruptCause::Transport),
             Error::Provider { .. } => Some(InterruptCause::ProviderError),
             Error::UpstreamProtocol(_) => Some(InterruptCause::TruncatedFrame),

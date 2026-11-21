@@ -675,9 +675,10 @@ pub(crate) fn classify_provider_failure(
     text.push_str(message);
 
     // Classify every structured field the body carries: the display
-    // selection keeps only one of `code`/`type`, and a generic transient
-    // class (`RateLimited`) must not mask a definitive refusal like
-    // `insufficient_quota` or `PaymentRequired` on the sibling field.
+    // selection keeps only one of `code`/`type`, and a transient class
+    // (`RateLimited`/`ModelOverloaded`) must not mask a definitive
+    // refusal like `insufficient_quota` or `PaymentRequired` on the
+    // sibling field.
     let mut candidates: Vec<&str> = Vec::new();
     if let Some(code) = code {
         candidates.push(code);
@@ -695,14 +696,19 @@ pub(crate) fn classify_provider_failure(
     let mut failure_class = classes
         .iter()
         .copied()
-        .find(|c| *c != FailureClass::RateLimited)
+        .find(|c| !c.is_retryable())
         .or_else(|| classes.first().copied())
         .or_else(|| status.and_then(classify_status))
         .or_else(|| classify_refusal(&text).map(|(class, _)| class));
 
-    // A 429-shaped status defaults to RateLimited, but an explicit quota
-    // or billing signal must win: the account cannot recover by waiting.
-    if failure_class == Some(FailureClass::RateLimited) && has_strong_quota_hint(&text) {
+    // A transient-shaped result defaults to its status class, but an
+    // explicit quota or billing signal must win: the account cannot
+    // recover by waiting.
+    if matches!(
+        failure_class,
+        Some(FailureClass::RateLimited | FailureClass::ModelOverloaded)
+    ) && has_strong_quota_hint(&text)
+    {
         failure_class = Some(FailureClass::QuotaExhausted);
     }
 

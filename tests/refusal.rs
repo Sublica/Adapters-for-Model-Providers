@@ -138,6 +138,25 @@ fn openai_429_quota_code_beats_a_rate_limit_type() {
 }
 
 #[test]
+fn openai_quota_code_beats_an_overload_error_type() {
+    // `type` maps to the other transient class; a definitive quota
+    // `code` still wins — failover must not replay an account that
+    // cannot recover by waiting.
+    let error = openai_chat::http_error_with_headers(
+        503,
+        &headers(&[]),
+        &body(json!({
+            "error": {
+                "message": "account billing limit reached",
+                "type": "service_unavailable",
+                "code": "PaymentRequired"
+            }
+        })),
+    );
+    assert_refusal(&error, FailureClass::QuotaExhausted, None);
+}
+
+#[test]
 fn openai_429_reset_headers_are_a_retry_after_fallback() {
     let error = openai_chat::http_error_with_headers(
         429,

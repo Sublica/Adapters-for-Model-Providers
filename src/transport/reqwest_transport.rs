@@ -66,25 +66,35 @@ impl Default for ReqwestTransport {
 /// arriving does not end the cancellation watch: a peer that stops
 /// sending mid-body (e.g. a rejected response drained for its error
 /// payload) would otherwise hold the drain open forever, so each poll
-/// races the byte stream against `RequestControl::cancel`.
+/// races the byte stream against `RequestControl::cancel`. The
+/// cancellation future is retained across polls: a dropped future
+/// unregisters its waiter and a stalled body would never wake.
 struct CancellableBody {
     inner: DynStream<'static, bytes::Bytes>,
-    cancel: tokio_util::sync::CancellationToken,
+    cancelled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    done: bool,
 }
 
 impl Stream for CancellableBody {
     type Item = Result<bytes::Bytes, crate::api::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let token = self.cancel.clone();
-        let cancelled = token.cancelled();
-        futures_util::pin_mut!(cancelled);
-        if cancelled.poll(cx).is_ready() {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            self.done = true;
             return Poll::Ready(Some(Err(crate::api::Error::Transport(
                 TransportError::Cancelled,
             ))));
         }
-        self.inner.as_mut().poll_next(cx)
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            other => other,
+        }
     }
 }
 
@@ -147,7 +157,8 @@ impl Transport for ReqwestTransport {
             headers,
             body: Box::pin(CancellableBody {
                 inner: Box::pin(body),
-                cancel: ctrl.cancel.clone(),
+                cancelled: Box::pin(ctrl.cancel.clone().cancelled_owned()),
+                done: false,
             }),
         })
     }

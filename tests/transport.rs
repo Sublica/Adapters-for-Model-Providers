@@ -3,6 +3,7 @@
 
 #![cfg(feature = "reqwest-transport")]
 
+use std::task::Poll;
 use std::time::Duration;
 
 use a4mp::transport::{HttpRequest, ReqwestTransport, Transport, TransportError};
@@ -84,24 +85,48 @@ async fn cancellation_wakes_a_stalled_response_body() {
         .expect("response headers never arrived")
         .unwrap();
 
-    // The first body chunk may arrive; then the stream stalls open.
+    // Drain the partial first chunk, then park one read: its registered
+    // waiter must fire when the caller cancels.
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
         std::future::poll_fn(|cx| res.body.as_mut().poll_next(cx)),
     )
     .await;
+
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl futures_util::task::ArcWake for Flag {
+        fn wake_by_ref(arc_self: &std::sync::Arc<Self>) {
+            arc_self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+    let waker = futures_util::task::waker(flag.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    // The body stalls: the read parks and keeps its waiter registered.
+    assert!(res.body.as_mut().poll_next(&mut cx).is_pending());
     cancel.cancel();
-    let item = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|cx| res.body.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("cancelled body drain did not settle")
-    .expect("body stream ended without an item");
+    assert!(
+        flag.0.load(std::sync::atomic::Ordering::SeqCst),
+        "cancelling a stalled body read did not wake the parked waiter"
+    );
+    let item = match res.body.as_mut().poll_next(&mut cx) {
+        Poll::Ready(Some(item)) => item,
+        other => panic!("cancelled body read produced no item: {other:?}"),
+    };
     match item {
         Err(a4mp::Error::Transport(TransportError::Cancelled)) => {}
         other => panic!("expected transport cancellation, got {other:?}"),
     }
+    // The body ends after the single cancellation error.
+    assert!(matches!(
+        res.body.as_mut().poll_next(&mut cx),
+        Poll::Ready(None)
+    ));
+    assert!(matches!(
+        a4mp::Error::Transport(TransportError::Cancelled).interrupt_cause(),
+        Some(a4mp::InterruptCause::Cancelled)
+    ));
 }
 
 #[tokio::test]

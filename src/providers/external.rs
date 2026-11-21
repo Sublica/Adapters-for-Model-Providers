@@ -1189,7 +1189,7 @@ impl ProcessSession {
         };
         for frame in frames {
             self.decode_frame(&frame);
-            if self.terminal.is_some() {
+            if self.terminal.is_some() || self.terminated {
                 return;
             }
         }
@@ -1200,6 +1200,12 @@ impl ProcessSession {
         match self.protocol.decode(frame, &mut raw) {
             Ok(()) => {
                 for ev in raw {
+                    // Events a protocol emits after its own terminal
+                    // are dropped: the first terminal outcome ends
+                    // event delivery.
+                    if self.terminated {
+                        break;
+                    }
                     self.track(ev);
                 }
             }
@@ -1304,8 +1310,10 @@ impl ProcessSession {
                 if other.is_terminal() {
                     // A protocol terminal ends the turn: close any
                     // still-open parts first so a `PartFinished` never
-                    // lands after the terminal event.
-                    self.close_parts();
+                    // lands after the terminal event. On `Interrupted`
+                    // tool calls stay open — a truncated call is not a
+                    // finished part.
+                    self.close_parts(!matches!(other, StreamEvent::Interrupted { .. }));
                     self.terminated = true;
                 }
                 self.pending.push_back(other);
@@ -1331,10 +1339,14 @@ impl ProcessSession {
         self.open_part(PartKey::Delta(kind_code(kind), wire), wire, kind)
     }
 
-    /// Emit `PartFinished` for every still-open part, in index order.
-    fn close_parts(&mut self) {
-        for (index, _) in std::mem::take(&mut self.open) {
-            self.pending.push_back(StreamEvent::PartFinished { index });
+    /// Emit `PartFinished` for still-open parts, in index order. With
+    /// `all` unset, tool calls stay open: an interrupted turn must not
+    /// present a call with truncated arguments as finished.
+    fn close_parts(&mut self, all: bool) {
+        for (index, kind) in std::mem::take(&mut self.open) {
+            if all || kind != PartKind::ToolCall {
+                self.pending.push_back(StreamEvent::PartFinished { index });
+            }
         }
         self.by_wire.clear();
         self.slots.clear();
@@ -1398,13 +1410,7 @@ impl ProcessSession {
         // tool calls unfinished: keep them open so the interruption can
         // report incomplete arguments. Text and other delivered parts
         // are final and still close.
-        for (index, kind) in std::mem::take(&mut self.open) {
-            if self.terminated || kind != PartKind::ToolCall {
-                self.pending.push_back(StreamEvent::PartFinished { index });
-            }
-        }
-        self.by_wire.clear();
-        self.slots.clear();
+        self.close_parts(self.terminated);
     }
 
     /// Cancel path: terminate + reap, then surface `Error::Cancelled`
@@ -1425,6 +1431,15 @@ impl Stream for ProcessSession {
         loop {
             if let Some(ev) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(ev)));
+            }
+            if self.terminated {
+                // The protocol terminal already ended the turn: no
+                // later frame is delivered. Reap the client rather
+                // than poll for output that can no longer change the
+                // outcome.
+                self.done = true;
+                self.abort();
+                return Poll::Ready(None);
             }
             if let Some(e) = self.terminal.take() {
                 self.done = true;
@@ -1556,7 +1571,15 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Result<Output
             if !closed.contains(&index) {
                 continue;
             }
-            let arguments = serde_json::from_str(&args).unwrap_or(Value::String(args));
+            // A finished call still must not publish malformed
+            // arguments: a fragment that `done` happened to follow is
+            // truncation, not a valid invocation.
+            let arguments = serde_json::from_str(if args.trim().is_empty() { "{}" } else { &args })
+                .map_err(|e| {
+                    Error::UpstreamProtocol(format!(
+                        "external client finished tool call '{name}' with malformed arguments: {e}"
+                    ))
+                })?;
             parts.push(ContentPart::ToolCall(ToolCall {
                 id,
                 name,

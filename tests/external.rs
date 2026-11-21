@@ -429,6 +429,64 @@ async fn chat_fails_when_client_exits_mid_tool_call() {
 }
 
 #[tokio::test]
+async fn frames_after_done_do_not_reach_the_stream() {
+    // The first terminal outcome ends event delivery: a delta the
+    // client emits after `done` is dropped, not surfaced.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"done\"}\n",
+            "{\"type\":\"delta\",\"text\":\"late\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::Finished { .. }))
+        .expect("no Finished event");
+    assert_eq!(
+        finished,
+        events.len() - 1,
+        "events followed the terminal: {events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        StreamEvent::TextDelta { text, .. } if text == "late"
+    )));
+}
+
+#[tokio::test]
+async fn finished_tool_call_with_truncated_arguments_errors() {
+    // `done` closes the call, but arguments that never formed valid
+    // JSON are truncation — not a string-valued `ToolCall`.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"tool_call\",\"id\":\"call-3\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}\n",
+            "{\"type\":\"done\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    match a
+        .chat(ChatRequest::default(), &RequestControl::default())
+        .await
+    {
+        Err(Error::UpstreamProtocol(m)) => {
+            assert!(m.contains("malformed arguments"), "{m}");
+        }
+        other => panic!("expected a malformed-arguments error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn jsonl_line_split_mid_line_is_reassembled() {
     // One JSON line split inside a string token across two chunks.
     let (proc, _h) = ScriptProcess::new(
