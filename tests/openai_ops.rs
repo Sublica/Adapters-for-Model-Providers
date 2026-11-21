@@ -29,6 +29,24 @@ fn adapter(transport: MockTransport) -> OpenAiAdapter {
     .unwrap()
 }
 
+fn responses_adapter(transport: MockTransport) -> OpenAiAdapter {
+    let target = ServiceTarget::new(
+        "test-vendor",
+        Protocol::OpenAiResponses,
+        url::Url::parse("https://api.vendor.test/v1").unwrap(),
+    );
+    OpenAiAdapter::new(
+        target,
+        AuthKind::Bearer,
+        Arc::new(transport),
+        Arc::new(StaticCredential(Credential::Bearer {
+            token: Secret::new(common::run_token("bearer")),
+            expires_at: None,
+        })),
+    )
+    .unwrap()
+}
+
 fn handle(id: &str) -> JobHandle {
     JobHandle {
         provider: ProviderId::new("test-vendor"),
@@ -591,6 +609,58 @@ async fn submit_job_uploads_jsonl_file_then_creates_batch() {
     assert_eq!(h.provider.as_str(), "test-vendor");
     assert_eq!(h.state["endpoint"], "/v1/chat/completions");
     assert_eq!(h.state["input_file_id"], "file-9");
+}
+
+#[tokio::test]
+async fn submit_job_on_a_responses_target_uses_the_responses_endpoint() {
+    // A Responses-bound adapter submits batches in the Responses wire
+    // format: the uploaded JSONL line and the batch creation request
+    // both name `/v1/responses`, and a Responses-native reasoning
+    // block — which the Chat Completions encoder refuses — replays
+    // verbatim.
+    let t = MockTransport::new();
+    t.push(Response::Json(
+        200,
+        json!({"id": "file-9", "purpose": "batch"}),
+    ));
+    t.push(Response::Json(
+        200,
+        json!({"id": "batch_7", "object": "batch", "status": "validating",
+               "endpoint": "/v1/responses"}),
+    ));
+    let a = responses_adapter(t.clone());
+
+    let mut req = ChatRequest {
+        model: "vendor-model".into(),
+        ..Default::default()
+    };
+    req.messages.push(Message::text(Role::User, "hi"));
+    req.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentPart::Reasoning(ReasoningBlock {
+            protocol: Protocol::OpenAiResponses,
+            opaque: json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            summary: None,
+        })],
+    });
+    let h = a
+        .submit_job(JobOperation::Chat(req), &RequestControl::default())
+        .await
+        .unwrap();
+
+    let upload = &t.recorded()[0];
+    assert_eq!(upload.url.path(), "/v1/files");
+    let body = String::from_utf8_lossy(&upload.body).into_owned();
+    // The JSONL line carries the Responses endpoint and the Responses
+    // encoder's `input` shape — not the Chat Completions `messages`.
+    assert!(body.contains(r#""url":"/v1/responses""#), "{body}");
+    assert!(body.contains(r#""input""#), "{body}");
+    assert!(body.contains(r#""type":"reasoning""#), "{body}");
+
+    let create = &t.recorded()[1];
+    assert_eq!(create.url.path(), "/v1/batches");
+    assert_eq!(body_json(create)["endpoint"], "/v1/responses");
+    assert_eq!(h.state["endpoint"], "/v1/responses");
 }
 
 #[tokio::test]

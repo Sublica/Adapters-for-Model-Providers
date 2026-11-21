@@ -144,11 +144,12 @@ impl Transport for ReqwestTransport {
             cancelled: Box::pin(ctrl.cancel.clone().cancelled_owned()),
             done: false,
         });
-        let body = if status.is_client_error() || status.is_server_error() {
-            // The rejection already arrived: a mid-body failure must
-            // not erase its status, headers or the bytes that did
-            // arrive — the refusal itself, with its retry metadata,
-            // is the outcome the caller maps. Only caller cancellation
+        let body = if !status.is_success() {
+            // The refusal already arrived — every non-2xx status, not
+            // only 4xx/5xx, is provider evidence the caller maps: a
+            // mid-body failure must not erase its status, headers or
+            // the bytes that did arrive, matching the refusal path the
+            // streaming adapters already use. Only caller cancellation
             // keeps its own shape.
             crate::transport::drain_error_body(&mut body).await
         } else {

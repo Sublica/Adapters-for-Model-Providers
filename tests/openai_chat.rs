@@ -337,6 +337,71 @@ async fn a_severed_done_frame_reports_truncation_not_success() {
 }
 
 #[tokio::test]
+async fn a_usage_chunk_does_not_hide_a_severed_done_frame() {
+    // `finish_reason` lands, then the empty-choices usage chunk, then
+    // the connection is cut after `data: [DONE]` but before its blank
+    // line. `Finished` must wait for an intact terminator or a clean
+    // EOF: emitting it at the usage chunk would release the upstream
+    // and bury the truncation behind a success event.
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\n",
+        "data: [DONE]"
+    );
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![sse]));
+    let a = adapter(t);
+    let mut stream = a
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+
+    let mut saw_usage = false;
+    loop {
+        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            Some(Ok(StreamEvent::Usage(_))) => saw_usage = true,
+            Some(Ok(StreamEvent::Finished { .. })) => {
+                panic!("a severed terminator reported success")
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                assert_eq!(
+                    e.interrupt_cause(),
+                    Some(InterruptCause::TruncatedFrame),
+                    "{e:?}"
+                );
+                break;
+            }
+            None => panic!("a severed terminator ended the stream cleanly"),
+        }
+    }
+    assert!(saw_usage, "the usage chunk still delivered");
+}
+
+#[tokio::test]
+async fn a_cr_delimited_done_frame_ends_the_stream() {
+    // `data: [DONE]` closed by two bare carriage returns is a valid
+    // complete frame — WHATWG framing accepts CR, LF and CRLF — not a
+    // truncated one.
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r";
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![sse]));
+    let a = adapter(t);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "a CR-delimited terminator must complete the stream: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn chat_stream_surfaces_provider_error_body() {
     let t = MockTransport::new();
     t.push(Response::Json(
@@ -411,6 +476,67 @@ fn sse_decoder_handles_crlf_and_split_frames() {
     let mut dec = SseDecoder::new();
     assert!(dec.feed(b": keep-alive").unwrap().is_empty());
     assert!(dec.finish().unwrap().is_empty());
+}
+
+#[test]
+fn sse_decoder_handles_cr_separators_and_split_terminators() {
+    // WHATWG framing: LF, CRLF and a bare CR are all line
+    // terminators, so two bare carriage returns close a frame just
+    // like `\n\n`. A trailing `\r` is unproven lookahead — it may pair
+    // with an `\n` next feed — so the second frame here waits for the
+    // following bytes.
+    let mut dec = SseDecoder::new();
+    let ev = dec.feed(b"data: a\r\rdata: b\r\r").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "a");
+    let ev = dec.feed(b"x").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "b");
+
+    // `\r` + `\r` across a feed boundary: the first CR is the line
+    // terminator, the second — once the next byte proves it bare —
+    // the blank line.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(b"data: a\r").unwrap().is_empty());
+    assert!(dec.feed(b"\r").unwrap().is_empty());
+    let ev = dec.feed(b"x").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "a");
+
+    // The same ambiguity resolved as CRLF: `\r` at a chunk end pairs
+    // with the `\n` that arrives next feed.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(b"data: a\r").unwrap().is_empty());
+    assert!(dec.feed(b"\n\r").unwrap().is_empty());
+    let ev = dec.feed(b"\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "a");
+
+    // Mixed terminators inside one frame.
+    let mut dec = SseDecoder::new();
+    let ev = dec.feed(b"data: x\ndata: y\r\r\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "x\ny");
+
+    // The reviewer's case: `data: [DONE]` closed by two bare carriage
+    // returns is a complete frame — it dispatches at EOF instead of
+    // being rejected as a truncated residual.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(b"data: [DONE]\r\r").unwrap().is_empty());
+    let ev = dec.finish().unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data, "[DONE]");
+
+    // A single `data: a\r` at EOF is an unterminated line —
+    // event-bearing residue that still reports truncation.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(b"data: a\r").unwrap().is_empty());
+    match dec.finish() {
+        Err(e @ Error::UpstreamProtocol(_)) => {
+            assert_eq!(e.interrupt_cause(), Some(InterruptCause::TruncatedFrame));
+        }
+        other => panic!("expected a truncation error, got {other:?}"),
+    }
 }
 
 #[test]

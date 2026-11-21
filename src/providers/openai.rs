@@ -453,10 +453,20 @@ impl Adapter for OpenAiAdapter {
         ctrl: &RequestControl,
     ) -> Result<JobHandle, Error> {
         let (endpoint, body) = match &op {
-            JobOperation::Chat(req) => (
-                "/v1/chat/completions".to_owned(),
-                openai_chat::build_request(req)?,
-            ),
+            JobOperation::Chat(req) => match self.target.protocol {
+                // Batches replay the bound wire format: a Responses
+                // target submits `/v1/responses` payloads — a Chat
+                // Completions encoder would reject native Responses
+                // items (e.g. replayed reasoning blocks) locally.
+                Protocol::OpenAiResponses => (
+                    "/v1/responses".to_owned(),
+                    openai_responses::build_request(req)?,
+                ),
+                _ => (
+                    "/v1/chat/completions".to_owned(),
+                    openai_chat::build_request(req)?,
+                ),
+            },
             JobOperation::Embed(req) => (
                 "/v1/embeddings".to_owned(),
                 openai_data::build_embed_request(req)?,

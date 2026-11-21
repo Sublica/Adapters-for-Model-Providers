@@ -30,10 +30,11 @@ const MAX_FRAME: usize = 8 * 1024 * 1024;
 #[derive(Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
-    /// Bytes already proven not to start a frame separator — scanning
-    /// for `\n\n` resumes here instead of rescanning every chunk from
-    /// zero (a terminator is always `\n`-led, so the cursor may sit at a
-    /// `\n` whose lookahead was incomplete).
+    /// The earliest position that could still start a line terminator —
+    /// scanning resumes here instead of rescanning every chunk from
+    /// zero. The cursor may sit at a `\r` or `\n` whose lookahead was
+    /// incomplete (a `\r` that may pair into CRLF, or a terminator at
+    /// the buffer tail whose blank-line check could not run).
     scan: usize,
     /// Frames decoded before a cap violation, queued for the driver so
     /// valid progress reaches the caller before the error does.
@@ -64,7 +65,7 @@ impl SseDecoder {
         let mut consumed = 0;
         let mut resume = self.scan;
         loop {
-            match find_frame_end(&self.buf, resume) {
+            match find_frame_end(&self.buf, resume, false) {
                 (Some((frame_end, next_frame)), _) => {
                     // The cap binds an individual event, not the transport
                     // chunk: a chunk above the cap made of small frames is
@@ -97,14 +98,11 @@ impl SseDecoder {
         }
         self.scan = resume;
         // The cap binds payload bytes, not an incomplete separator
-        // lookahead. `scan` is the earliest position that could still
-        // lead a terminator (`\n`, `\n\r`, or `\r\n` completing a CRLF
-        // pair), and a `\r` immediately before it is stripped from the
-        // payload on completion — so the provable payload ends one byte
-        // earlier still. A frame exactly at the cap whose `\n\n`,
-        // `\n\r\n` or `\r\n\r\n` splits across feeds is accepted the
-        // same as one whose separator arrived in this chunk.
-        let residual = self.scan - usize::from(self.scan > 0 && self.buf[self.scan - 1] == b'\r');
+        // lookahead. `scan` sits at the earliest position that could
+        // still start a line terminator, so the provable payload ends
+        // there — a CR, LF or CRLF separator split across feeds is
+        // accepted exactly like one that arrived in this chunk.
+        let residual = self.scan;
         if residual > MAX_FRAME {
             self.pending = out;
             return Err(Error::UpstreamProtocol(format!(
@@ -122,69 +120,98 @@ impl SseDecoder {
         std::mem::take(&mut self.pending)
     }
 
-    /// End of stream. Leftover bytes are a frame cut in the middle of
-    /// its bytes, never a complete event — a stream cut after
-    /// `data: [DONE]` but before the blank-line delimiter must not
-    /// reach the provider decoder as a terminator, so the residual is
-    /// refused as a truncation instead of being dispatched. Residue
-    /// that holds no event (blank lines or a severed heartbeat) is
-    /// not a frame and ends cleanly.
+    /// End of stream. A separator only provable once no more bytes can
+    /// arrive — a bare CR at the buffer tail — still completes its
+    /// frame, so complete tail frames dispatch like any other. What
+    /// then remains is a frame cut in the middle of its bytes, never a
+    /// complete event: a stream cut after `data: [DONE]` but before
+    /// the blank-line delimiter must not reach the provider decoder as
+    /// a terminator, so the residual is refused as a truncation
+    /// instead of being dispatched. Residue that holds no event (blank
+    /// lines or a severed heartbeat) is not a frame and ends cleanly.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, Error> {
         self.scan = 0;
-        let frame = std::mem::take(&mut self.buf);
-        if frame.is_empty() {
-            return Ok(Vec::new());
+        let buf = std::mem::take(&mut self.buf);
+        let mut out = Vec::new();
+        let mut consumed = 0;
+        // Decode every frame the EOF-disambiguated scan proves complete.
+        while let (Some((frame_end, next)), _) = find_frame_end(&buf, consumed, true) {
+            if frame_end - consumed > MAX_FRAME {
+                self.pending = out;
+                return Err(Error::UpstreamProtocol(format!(
+                    "SSE frame exceeds {} MiB cap",
+                    MAX_FRAME / (1024 * 1024)
+                )));
+            }
+            if let Some(ev) = parse_frame(&buf[consumed..frame_end]) {
+                out.push(ev);
+            }
+            consumed = next;
         }
-        if parse_frame(&frame).is_some() {
+        if parse_frame(&buf[consumed..]).is_some() {
             return Err(Error::UpstreamProtocol(
                 "stream ended inside an SSE frame".into(),
             ));
         }
-        Ok(Vec::new())
+        Ok(out)
     }
 }
 
-/// Locate the first complete frame at or after `from`. Returns
-/// `(Some((frame_len, total_len_including_separator)), _)` on a hit, or
-/// `(None, resume)` where `resume` is the position scanning may safely
-/// restart from next feed — the earliest `\n` whose lookahead could not
-/// complete a separator, or `buf.len()` when none was seen.
-fn find_frame_end(buf: &[u8], from: usize) -> (Option<(usize, usize)>, usize) {
+/// Locate the first complete frame at or after `from`. A frame ends on
+/// a blank line — a line terminator immediately followed by another
+/// line terminator — and a line terminator is any of LF, CRLF or a bare
+/// CR. Returns `(Some((frame_end, next_frame)), _)` on a hit —
+/// `frame_end` excludes both terminators — or `(None, resume)` where
+/// `resume` is where scanning may safely restart next feed: the
+/// earliest unproven terminator lookahead, or `buf.len()` when none was
+/// seen. With `eof`, no lookahead is unproven: a trailing `\r` is a
+/// complete bare-CR terminator.
+fn find_frame_end(buf: &[u8], from: usize, eof: bool) -> (Option<(usize, usize)>, usize) {
     let mut i = from;
     while i < buf.len() {
-        if buf[i] != b'\n' {
+        if buf[i] != b'\n' && buf[i] != b'\r' {
             i += 1;
             continue;
         }
-        if i + 1 >= buf.len() {
-            // Trailing `\n` — could lead a `\n\n` or `\n\r\n` next feed.
-            return (None, i);
-        }
-        // "\n\n": LF-terminated line followed by a bare LF.
-        if buf[i + 1] == b'\n' {
-            let end = if i > 0 && buf[i - 1] == b'\r' {
-                i - 1
+        // The terminator ending the current line. A `\r` at the buffer
+        // tail is unproven mid-stream — it may pair with a `\n` that
+        // arrives next feed — and a bare CR at EOF.
+        let line_end = if buf[i] == b'\n' {
+            i + 1
+        } else if i + 1 >= buf.len() {
+            if eof {
+                i + 1
             } else {
-                i
-            };
-            return (Some((end, i + 2)), 0);
-        }
-        if buf[i + 1] == b'\r' {
-            if i + 2 >= buf.len() {
-                // Trailing `\n\r` — could complete to `\n\r\n` next feed.
                 return (None, i);
             }
-            // "\n\r\n": LF-terminated line followed by a CRLF line.
-            if buf[i + 2] == b'\n' {
-                let end = if i > 0 && buf[i - 1] == b'\r' {
-                    i - 1
-                } else {
-                    i
-                };
-                return (Some((end, i + 3)), 0);
-            }
+        } else if buf[i + 1] == b'\n' {
+            i + 2
+        } else {
+            i + 1
+        };
+        // A blank line — a second terminator starting where this one
+        // ended — completes the frame. At the buffer tail the
+        // lookahead is unproven unless the stream already ended.
+        if line_end >= buf.len() {
+            return (None, if eof { buf.len() } else { i });
         }
-        i += 1;
+        let next = match buf[line_end] {
+            b'\n' => Some(line_end + 1),
+            b'\r' if line_end + 1 >= buf.len() => {
+                if eof {
+                    Some(line_end + 1)
+                } else {
+                    return (None, i);
+                }
+            }
+            b'\r' if buf[line_end + 1] == b'\n' => Some(line_end + 2),
+            b'\r' => Some(line_end + 1),
+            _ => None,
+        };
+        match next {
+            Some(next) => return (Some((i, next)), 0),
+            None => i = line_end,
+        }
     }
     (None, buf.len())
 }
@@ -194,8 +221,7 @@ fn parse_frame(frame: &[u8]) -> Option<SseEvent> {
     let mut ev = SseEvent::default();
     let mut data = String::new();
     let mut has_data = false;
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for line in text.split(['\r', '\n']) {
         if line.is_empty() || line.starts_with(':') {
             continue; // blank lines and comments/heartbeats
         }
@@ -279,7 +305,11 @@ impl Stream for SseStream {
                         // severed residual ends the stream on the
                         // truncation error behind them.
                         Ok(events) => self.pending.extend(events),
-                        Err(e) => self.terminal = Some(e),
+                        Err(e) => {
+                            let drained = self.decoder.take_pending();
+                            self.pending.extend(drained);
+                            self.terminal = Some(e);
+                        }
                     }
                 }
                 Poll::Pending => return Poll::Pending,

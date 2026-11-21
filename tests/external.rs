@@ -35,6 +35,9 @@ struct ProcHandle {
     stdin: Mutex<Vec<bytes::Bytes>>,
     terminates: Mutex<u32>,
     waits: Mutex<u32>,
+    /// `wait` ran while scripted output was still undrained — the
+    /// lock-held blocking call the drain-before-wait ordering forbids.
+    waited_with_undrained_output: std::sync::atomic::AtomicBool,
 }
 
 /// A shared "still running" latch for a gated `wait`: `wait` blocks
@@ -162,6 +165,11 @@ impl Process for ScriptProcess {
 
     fn wait(&mut self) -> Result<i32, Error> {
         *self.handle.waits.lock().unwrap() += 1;
+        if !self.chunks.is_empty() {
+            self.handle
+                .waited_with_undrained_output
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(gate) = self.wait_gate.take() {
             gate.wait();
         }
@@ -1140,6 +1148,42 @@ async fn a_newline_terminated_done_waits_for_the_refused_exit() {
         }
     }
     assert_eq!(text, "partial");
+}
+
+#[tokio::test]
+async fn a_mid_stream_terminal_drains_output_before_the_exit_wait() {
+    // `done` arrives newline-terminated while output is still behind
+    // it: the child's exit can depend on that pipe draining — a
+    // real child blocked on a full pipe cannot exit until the reader
+    // consumes it. `wait` must therefore run only after output EOF,
+    // never holding the process lock across the drain.
+    let (proc, h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"done\"}\n",
+            "trailing diagnostic output the child must flush\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "expected the held terminal after the exit status: {events:?}"
+    );
+    assert_eq!(*h.terminates.lock().unwrap(), 0);
+    assert_eq!(*h.waits.lock().unwrap(), 1);
+    assert!(
+        !h.waited_with_undrained_output
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the exit wait ran before the post-terminal output drained"
+    );
 }
 
 #[tokio::test]

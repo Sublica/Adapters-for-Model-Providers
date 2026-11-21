@@ -174,6 +174,50 @@ async fn a_refused_response_survives_a_failed_body_read() {
 }
 
 #[tokio::test]
+async fn a_non_success_status_survives_a_failed_body_read() {
+    // A surfaced 3xx carries the same refusal contract as a 429:
+    // status, headers and the bytes that did arrive — a mid-body
+    // failure must not erase them for a transport error. `300` is not
+    // auto-followed, so the status reaches the buffered path intact.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = conn.read(&mut buf).await;
+        conn.write_all(
+            b"HTTP/1.1 300 Multiple Choices\r\nx-trace: t-9\r\ncontent-length: 100\r\n\r\n{\"choices\":[{\"href\":\"/a\"",
+        )
+        .await
+        .unwrap();
+        // Dropping the connection truncates the declared body.
+    });
+
+    let transport =
+        ReqwestTransport::with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let res = transport
+        .send(
+            HttpRequest::get(url::Url::parse(&format!("http://{addr}/")).unwrap()),
+            &RequestControl::default(),
+        )
+        .await
+        .expect("a non-success response must outlive its failed body");
+    assert_eq!(res.status.as_u16(), 300);
+    assert_eq!(
+        res.headers.get("x-trace").unwrap(),
+        "t-9",
+        "response metadata was lost with the failed body"
+    );
+    assert_eq!(
+        &res.body[..],
+        b"{\"choices\":[{\"href\":\"/a\"",
+        "the partial body bytes were lost"
+    );
+}
+
+#[tokio::test]
 async fn connect_error_does_not_echo_a_url_query_credential() {
     // Reserve a free port, then drop the listener so the connect is
     // refused deterministically without a real network dependency.

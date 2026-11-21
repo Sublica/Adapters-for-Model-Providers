@@ -1278,6 +1278,12 @@ impl ProcessSession {
     #[allow(unreachable_patterns)] // reachable only to downstream crates (non_exhaustive enums)
     fn ingest(&mut self, chunk: &[u8]) {
         self.push_tail(chunk);
+        if self.terminal.is_some() || self.terminated {
+            // Bytes after the terminal outcome are pipe drain, not
+            // events: consuming them lets a child still writing empty
+            // its pipe and exit, while decode is already closed.
+            return;
+        }
         let frames = match self.framing {
             ClientFraming::Lines => self.framer.feed(chunk),
             ClientFraming::Whole => {
@@ -1671,34 +1677,36 @@ impl Stream for ProcessSession {
             }
             if self.terminated && self.exit.is_none() {
                 if self.deferred_terminal.is_some() {
-                    if !self.waited {
-                        // A terminal decoded before the output ended:
-                        // its exit status is still collectible, so it
-                        // waits behind the same detached `wait` the
-                        // EOF path uses rather than ending the turn
-                        // unchecked. Output keeps draining meanwhile —
-                        // a child still writing must not block on a
-                        // full pipe.
-                        self.start_exit_wait();
+                    if self.waited {
+                        // No exit status is coming — the process is
+                        // already gone — so the held terminal is
+                        // released now.
+                        let terminal = self
+                            .deferred_terminal
+                            .take()
+                            .expect("deferred terminal checked above");
+                        self.pending.push_back(terminal);
                         continue;
                     }
-                    // No exit status is coming — the process is
-                    // already gone — so the held terminal is released
-                    // now.
-                    let terminal = self
-                        .deferred_terminal
-                        .take()
-                        .expect("deferred terminal checked above");
-                    self.pending.push_back(terminal);
-                    continue;
+                    // A terminal decoded before output ended: the exit
+                    // status is collected only after the remaining
+                    // output drains. A detached `wait` holds the
+                    // process lock across a blocking host call —
+                    // starting it now would deadlock a child whose
+                    // pipe is still full (it cannot exit until the
+                    // drain it blocks) and would freeze the cancel
+                    // path inside the same lock. The terminal stays
+                    // held and the loop falls through to the output
+                    // poll; `on_eof` starts the wait.
+                } else {
+                    // The protocol terminal already ended the turn: no
+                    // later frame is delivered. Reap the client rather
+                    // than poll for output that can no longer change
+                    // the outcome.
+                    self.done = true;
+                    self.abort();
+                    return Poll::Ready(None);
                 }
-                // The protocol terminal already ended the turn: no
-                // later frame is delivered. Reap the client rather
-                // than poll for output that can no longer change the
-                // outcome.
-                self.done = true;
-                self.abort();
-                return Poll::Ready(None);
             }
             if self.done {
                 return Poll::Ready(None);

@@ -509,8 +509,10 @@ pub struct ChatStreamDecoder {
     text_part: Option<u32>,
     reasoning_part: Option<u32>,
     tool_parts: HashMap<u64, u32>,
-    /// Stop reason seen in `finish_reason`, held until the usage chunk or
-    /// the stream terminator so `Finished` stays the terminal event.
+    /// Stop reason seen in `finish_reason`, held until an intact
+    /// terminator (`[DONE]`) or a clean end of body so `Finished`
+    /// stays the terminal event — and a `Finished` released early can
+    /// never mask a severed terminator behind it.
     pending_stop: Option<StopReason>,
     /// The provider sent its own terminal marker (`finish_reason` or
     /// `[DONE]`). Without one, an end of body is an interrupted stream.
@@ -681,20 +683,20 @@ impl crate::transport::SseEventDecoder for ChatStreamDecoder {
                 self.terminated = true;
                 self.close_parts(&mut out);
                 // Hold the stop reason: OpenAI emits usage in the same
-                // chunk or in a later empty-choices chunk. Emitting
-                // `Finished` here would make `Usage` follow the terminal
-                // event (and disappear for consumers that stop there).
+                // chunk or in a later empty-choices chunk, so a
+                // `Finished` emitted now would both precede `Usage`
+                // and release the upstream before the `[DONE]`
+                // terminator is proven intact — a severed one would
+                // hide behind the success event instead of reporting
+                // truncation. It releases at the terminator or on a
+                // clean end of body, never earlier.
                 self.pending_stop = Some(stop_reason(reason));
             }
         }
         // Usage before the terminal event, matching Ollama, Anthropic,
         // Gemini and Responses. The usage-only chunk has no `choices`.
-        let usage = v.get("usage").filter(|u| !u.is_null());
-        if let Some(u) = usage {
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             out.push(StreamEvent::Usage(decode_usage(u)));
-        }
-        if usage.is_some() && self.pending_stop.is_some() {
-            self.emit_finished(&mut out);
         }
         Ok(out)
     }
