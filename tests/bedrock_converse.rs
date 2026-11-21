@@ -551,8 +551,8 @@ async fn chat_stream_decodes_frames_split_mid_frame() {
             "start:2:Reasoning",
             "native:Some(2):{\"reasoningContent\":{\"signature\":\"sig_1\"}}",
             "stop:2",
-            "finished",
             "usage",
+            "finished",
         ]
     );
 }

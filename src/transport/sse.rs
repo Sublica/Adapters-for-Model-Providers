@@ -35,6 +35,9 @@ pub struct SseDecoder {
     /// zero (a terminator is always `\n`-led, so the cursor may sit at a
     /// `\n` whose lookahead was incomplete).
     scan: usize,
+    /// Frames decoded before a cap violation, queued for the driver so
+    /// valid progress reaches the caller before the error does.
+    pending: Vec<SseEvent>,
 }
 
 impl SseDecoder {
@@ -70,6 +73,7 @@ impl SseDecoder {
                     // parsing keeps a pathological peer from forcing a
                     // multi-megabyte `String` allocation either way.
                     if frame_end - consumed > MAX_FRAME {
+                        self.pending = out;
                         return Err(Error::UpstreamProtocol(format!(
                             "SSE frame exceeds {} MiB cap",
                             MAX_FRAME / (1024 * 1024)
@@ -92,13 +96,26 @@ impl SseDecoder {
             resume -= consumed;
         }
         self.scan = resume;
-        if self.buf.len() > MAX_FRAME {
+        // The cap binds payload bytes, not an incomplete separator
+        // lookahead: `scan` is the earliest position that could still
+        // lead a terminator, so a frame exactly at the cap whose `\n\n`
+        // (or `\n\r\n`) splits across feeds is accepted the same as one
+        // whose separator arrived in this chunk.
+        if self.scan > MAX_FRAME {
+            self.pending = out;
             return Err(Error::UpstreamProtocol(format!(
                 "SSE frame exceeds {} MiB cap",
                 MAX_FRAME / (1024 * 1024)
             )));
         }
         Ok(out)
+    }
+
+    /// Frames decoded before a cap violation. The driver drains these
+    /// after `feed` reports the error so the valid prefix is delivered
+    /// before the retry-unsafe failure.
+    pub fn take_pending(&mut self) -> Vec<SseEvent> {
+        std::mem::take(&mut self.pending)
     }
 
     /// End of stream: flush a trailing frame that had no terminator.
@@ -196,6 +213,8 @@ pub struct SseStream {
     inner: DynStream<'static, bytes::Bytes>,
     decoder: SseDecoder,
     pending: VecDeque<SseEvent>,
+    /// A cap violation queued behind the frames decoded before it.
+    terminal: Option<Error>,
     finished: bool,
 }
 
@@ -205,6 +224,7 @@ impl SseStream {
             inner,
             decoder: SseDecoder::new(),
             pending: VecDeque::new(),
+            terminal: None,
             finished: false,
         }
     }
@@ -218,6 +238,10 @@ impl Stream for SseStream {
             if let Some(ev) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(ev)));
             }
+            if let Some(e) = self.terminal.take() {
+                self.finished = true;
+                return Poll::Ready(Some(Err(e)));
+            }
             if self.finished {
                 return Poll::Ready(None);
             }
@@ -225,8 +249,10 @@ impl Stream for SseStream {
                 Poll::Ready(Some(Ok(bytes))) => match self.decoder.feed(&bytes) {
                     Ok(events) => self.pending.extend(events),
                     Err(e) => {
+                        let drained = self.decoder.take_pending();
+                        self.pending.extend(drained);
                         self.finished = true;
-                        return Poll::Ready(Some(Err(e)));
+                        self.terminal = Some(e);
                     }
                 },
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),

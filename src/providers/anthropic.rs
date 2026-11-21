@@ -171,13 +171,7 @@ impl AnthropicAdapter {
                 headers,
                 mut body,
             } = res;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
-                match chunk {
-                    Ok(b) => bytes.extend_from_slice(&b),
-                    Err(e) => return Err(e),
-                }
-            }
+            let bytes = crate::transport::drain_error_body(&mut body).await?;
             return Err(anthropic_messages::http_error_with_headers(
                 status.as_u16(),
                 &headers,

@@ -29,6 +29,9 @@ pub enum Response {
     TextWithHeaders(u16, http::HeaderMap, &'static str),
     /// Raw SSE body emitted as one or more byte chunks.
     Sse(Vec<&'static str>),
+    /// Streaming body that yields chunks then fails mid-body; carries a
+    /// status and headers for error-path tests.
+    StreamFail(u16, http::HeaderMap, Vec<&'static str>, Error),
     Fail(TransportError),
 }
 
@@ -103,7 +106,9 @@ impl Transport for MockTransport {
                 headers,
                 body: t.as_bytes().to_vec().into(),
             }),
-            Response::Sse(_) => Err(TransportError::Io("stream response for send".into())),
+            Response::Sse(_) | Response::StreamFail(..) => {
+                Err(TransportError::Io("stream response for send".into()))
+            }
             Response::Fail(e) => Err(e),
         }
     }
@@ -160,6 +165,20 @@ impl Transport for MockTransport {
                 let body: DynStream<'static, bytes::Bytes> = Box::pin(futures_util::stream::iter(
                     [Ok::<_, Error>(bytes::Bytes::from_static(t.as_bytes()))],
                 ));
+                Ok(StreamingResponse {
+                    status: http::StatusCode::from_u16(status).unwrap(),
+                    headers,
+                    body,
+                })
+            }
+            Response::StreamFail(status, headers, chunks, e) => {
+                let items: Vec<Result<bytes::Bytes, Error>> = chunks
+                    .into_iter()
+                    .map(|c| Ok(bytes::Bytes::from_static(c.as_bytes())))
+                    .chain([Err(e)])
+                    .collect();
+                let body: DynStream<'static, bytes::Bytes> =
+                    Box::pin(futures_util::stream::iter(items));
                 Ok(StreamingResponse {
                     status: http::StatusCode::from_u16(status).unwrap(),
                     headers,

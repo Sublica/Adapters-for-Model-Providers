@@ -659,10 +659,33 @@ pub(crate) fn classify_provider_failure(
         text.push_str(code);
         text.push(' ');
     }
+    // A structured error body can carry both a generic `type` and a
+    // specific `code`; the display selection keeps one of them, so
+    // classification and the quota-hint upgrade consult the other too.
+    if let Some(err) = raw.map(|v| v.get("error").unwrap_or(v)) {
+        for key in ["code", "type"] {
+            if let Some(extra) = err.get(key).and_then(Value::as_str) {
+                if Some(extra) != code {
+                    text.push_str(extra);
+                    text.push(' ');
+                }
+            }
+        }
+    }
     text.push_str(message);
 
     let mut failure_class = code
         .and_then(classify_code)
+        .or_else(|| {
+            raw.and_then(|v| {
+                let err = v.get("error").unwrap_or(v);
+                ["code", "type"]
+                    .iter()
+                    .filter_map(|k| err.get(*k).and_then(Value::as_str))
+                    .find(|c| Some(*c) != code)
+            })
+            .and_then(classify_code)
+        })
         .or_else(|| status.and_then(classify_status))
         .or_else(|| classify_refusal(&text).map(|(class, _)| class));
 

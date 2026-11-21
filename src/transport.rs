@@ -146,6 +146,34 @@ pub struct StreamingResponse {
     pub body: DynStream<'static, bytes::Bytes>,
 }
 
+/// Drain a rejected response's error body for mapping.
+///
+/// A mid-body read failure does not erase the refusal: the status and
+/// headers that already arrived carry its class, so the partial body is
+/// returned for the caller to map through its error mapper. Only caller
+/// cancellation keeps its own shape — it is the caller's signal, not
+/// provider evidence.
+pub async fn drain_error_body(
+    body: &mut DynStream<'static, bytes::Bytes>,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+        match chunk {
+            Ok(b) => bytes.extend_from_slice(&b),
+            Err(e) => {
+                if matches!(
+                    e,
+                    Error::Cancelled | Error::Transport(TransportError::Cancelled)
+                ) {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Transport-layer failure: before the request, or mid-body.
 /// Provider-level rejections are `Error::Provider`, not transport errors.
 #[derive(Debug, thiserror::Error)]

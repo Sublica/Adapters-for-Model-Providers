@@ -586,7 +586,10 @@ pub fn profiles() -> Vec<ProviderProfile> {
                 "oci-generative-ai",
                 "oci-genai",
             ],
-            auth: vec![AuthSpec::ApiKey, AuthSpec::CloudIdentity],
+            // The only bound adapter is OpenAI-compatible and rejects
+            // `Credential::Cloud`; cloud identity stays unadvertised
+            // until a target can serve it.
+            auth: KEY.to_vec(),
             targets: vec![region(
                 CHAT,
                 "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com/openai/v1",

@@ -317,7 +317,9 @@ fn openai_chat() -> CapabilityMatrix {
             Modality::Audio,
             Modality::File,
         ],
-        &[Modality::Text, Modality::Audio],
+        // The chat decoders discard `message.audio`/`delta.audio`; audio
+        // output stays unadvertised until both result paths carry it.
+        &[Modality::Text],
     );
     m.thinking = ThinkingCapability {
         streaming_deltas: true,
@@ -392,7 +394,9 @@ fn openai_responses() -> CapabilityMatrix {
             Modality::Audio,
             Modality::File,
         ],
-        &[Modality::Text, Modality::Audio],
+        // `output_audio` content is not decoded; audio output stays
+        // unadvertised until the result paths carry it.
+        &[Modality::Text],
     );
     m.thinking = ThinkingCapability {
         streaming_deltas: true,

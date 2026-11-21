@@ -518,10 +518,61 @@ async fn chat_stream_decodes_blocks_deltas_signatures_and_usage() {
             "args:2:{\"a\":",
             "args:2:1}",
             "finish:2",
-            "stop:Some(ToolUse)",
             "usage:None/Some(64)/0",
+            "stop:Some(ToolUse)",
         ]
     );
+}
+
+#[tokio::test]
+async fn chat_stream_eof_before_message_stop_is_interrupted() {
+    // `message_delta` delivers stop_reason and usage, but the wire
+    // truncates before the `message_stop` frame: the turn is not a
+    // successful completion even though a stop reason was declared.
+    let sse: &'static str = Box::leak(
+        format!(
+            "event: message_start\ndata: {}\n\nevent: message_delta\ndata: {}\n\n",
+            json!({"type": "message_start", "message": {
+                "id": "msg_s1", "type": "message", "role": "assistant",
+                "model": "claude-test-1", "content": [], "stop_reason": null,
+                "usage": {"input_tokens": 15, "output_tokens": 2},
+            }}),
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                   "usage": {"output_tokens": 7}}),
+        )
+        .into_boxed_str(),
+    );
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![sse]));
+    let a = adapter(t);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Finished { .. })),
+        "EOF before message_stop must not emit Finished: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Interrupted {
+            cause: InterruptCause::UnexpectedEof,
+            incomplete_tool_calls: false
+        }
+    )));
+    // The accounting that arrived before the truncation still reaches
+    // the caller.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Usage(u) if u.output_tokens == Some(7)
+    )));
 }
 
 #[tokio::test]

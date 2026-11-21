@@ -419,3 +419,62 @@ fn sse_decoder_refuses_one_complete_event_above_the_cap() {
         other => panic!("expected UpstreamProtocol error, got {other:?}"),
     }
 }
+
+#[test]
+fn sse_decoder_cap_is_consistent_across_split_separators() {
+    // A frame exactly at the cap is accepted whether its separator
+    // arrives whole or split across transport chunks.
+    let max = 8 * 1024 * 1024;
+    let mut frame = b"data: ".to_vec();
+    frame.resize(max, b'x');
+    assert_eq!(frame.len(), max);
+
+    // One-shot: whole frame + separator in a single feed.
+    let mut dec = SseDecoder::new();
+    let mut whole = frame.clone();
+    whole.extend_from_slice(b"\n\n");
+    let ev = dec.feed(&whole).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data.len(), max - 6);
+
+    // `\n\n` split: first feed ends on the separator-leading `\n`, which
+    // is ambiguous lookahead, not over-cap payload.
+    let mut dec = SseDecoder::new();
+    let mut first = frame.clone();
+    first.push(b'\n');
+    assert!(dec.feed(&first).unwrap().is_empty());
+    let ev = dec.feed(b"\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data.len(), max - 6);
+
+    // `\n\r\n` split three ways across feeds.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(&frame).unwrap().is_empty());
+    assert!(dec.feed(b"\n").unwrap().is_empty());
+    assert!(dec.feed(b"\r").unwrap().is_empty());
+    let ev = dec.feed(b"\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data.len(), max - 6);
+}
+
+#[test]
+fn sse_decoder_delivers_valid_frames_before_a_cap_violation() {
+    // One transport chunk: a complete valid frame followed by an
+    // oversized frame. The valid prefix must reach the caller before
+    // the error does.
+    let mut chunk = b"data: small\n\n".to_vec();
+    let mut big = b"data: ".to_vec();
+    big.resize(big.len() + 9 * 1024 * 1024, b'x');
+    big.extend_from_slice(b"\n\n");
+    chunk.extend_from_slice(&big);
+
+    let mut dec = SseDecoder::new();
+    match dec.feed(&chunk) {
+        Err(e @ Error::UpstreamProtocol(_)) => assert!(e.to_string().contains("cap")),
+        other => panic!("expected UpstreamProtocol error, got {other:?}"),
+    }
+    let pending = dec.take_pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].data, "small");
+    assert!(dec.take_pending().is_empty());
+}

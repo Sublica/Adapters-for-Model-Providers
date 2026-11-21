@@ -127,7 +127,7 @@ pub struct ModelRef {
 /// those keys into the same object, so a gateway can forward or store the
 /// metadata without a schema change while unknown keys survive a round
 /// trip.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub id: String,
@@ -138,19 +138,46 @@ pub struct ModelInfo {
     pub extensions: Extensions,
 }
 
+/// Canonical keys an extension may not duplicate or replace on the
+/// wire: flattening shares the object, so `id` and `ownedBy` are
+/// reserved at the serialization boundary.
+const MODEL_INFO_RESERVED: &[&str] = &["id", "ownedBy"];
+
+impl Serialize for ModelInfo {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        if let Some(owned_by) = &self.owned_by {
+            map.serialize_entry("ownedBy", owned_by)?;
+        }
+        for (key, value) in &self.extensions {
+            if MODEL_INFO_RESERVED.contains(&key.as_str()) {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
 impl ModelInfo {
     /// Look up one provider-native metadata slot.
     pub fn extension(&self, key: &str) -> Option<&serde_json::Value> {
         self.extensions.get(key)
     }
 
-    /// Insert or replace a provider-native metadata slot.
+    /// Insert or replace a provider-native metadata slot. The canonical
+    /// keys (`id`, `ownedBy`) are reserved and are never stored here.
     pub fn set_extension(
         &mut self,
         key: impl Into<String>,
         value: impl Into<serde_json::Value>,
     ) -> &mut Self {
-        self.extensions.insert(key.into(), value.into());
+        let key = key.into();
+        if !MODEL_INFO_RESERVED.contains(&key.as_str()) {
+            self.extensions.insert(key, value.into());
+        }
         self
     }
 }

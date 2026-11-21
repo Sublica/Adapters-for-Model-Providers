@@ -370,6 +370,36 @@ fn metadata_extension_slots_survive_a_gateway_round_trip() {
     assert_eq!(decoded.owned_by.as_deref(), Some("provider"));
 }
 
+#[test]
+fn model_info_extensions_cannot_shadow_canonical_fields() {
+    let mut info = ModelInfo {
+        id: "provider/model-1".into(),
+        owned_by: Some("provider".into()),
+        ..Default::default()
+    };
+    // Reserved keys are refused by `set_extension`.
+    info.set_extension("id", json!("spoofed"));
+    info.set_extension("ownedBy", json!("spoofed"));
+    info.set_extension("contextWindow", json!(1_000_000));
+    assert_eq!(info.id, "provider/model-1");
+    assert_eq!(info.owned_by.as_deref(), Some("provider"));
+    assert!(info.extension("id").is_none());
+    assert!(info.extension("ownedBy").is_none());
+
+    // An extension map arriving from provider code may still carry a
+    // colliding key; serialization drops it rather than emitting a
+    // duplicate field that would shadow the canonical value.
+    info.extensions.insert("id".into(), json!("spoofed"));
+    info.extensions.insert("ownedBy".into(), json!("spoofed"));
+    let text = serde_json::to_string(&info).unwrap();
+    assert_eq!(text.matches("\"id\"").count(), 1, "{text}");
+    assert_eq!(text.matches("\"ownedBy\"").count(), 1, "{text}");
+    let decoded: ModelInfo = serde_json::from_str(&text).unwrap();
+    assert_eq!(decoded.id, "provider/model-1");
+    assert_eq!(decoded.owned_by.as_deref(), Some("provider"));
+    assert_eq!(decoded.extension("contextWindow"), Some(&json!(1_000_000)));
+}
+
 /// One adapter over a scripted chunk list.
 async fn stream_from_chunks(
     provider: &'static str,

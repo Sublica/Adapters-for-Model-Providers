@@ -102,6 +102,24 @@ fn openai_429_insufficient_quota_beats_the_generic_429_class() {
 }
 
 #[test]
+fn openai_429_quota_code_beats_a_generic_error_type() {
+    // The selected `type` is generic; the sibling structured `code`
+    // still carries the explicit refusal and must win.
+    let error = openai_chat::http_error_with_headers(
+        429,
+        &headers(&[("retry-after", "30")]),
+        &body(json!({
+            "error": {
+                "message": "You exceeded your current quota, please check your plan and billing details",
+                "type": "server_error",
+                "code": "insufficient_quota"
+            }
+        })),
+    );
+    assert_refusal(&error, FailureClass::QuotaExhausted, Some(30_000));
+}
+
+#[test]
 fn openai_429_reset_headers_are_a_retry_after_fallback() {
     let error = openai_chat::http_error_with_headers(
         429,
@@ -152,6 +170,46 @@ async fn openai_stream_status_error_keeps_response_headers() {
         Ok(_) => panic!("expected a provider error"),
     };
     assert_refusal(&error, FailureClass::RateLimited, Some(7_000));
+}
+
+#[tokio::test]
+async fn openai_stream_error_body_failure_keeps_response_metadata() {
+    // A mid-body transport error while draining a rejected response
+    // must not discard the already-known status and headers.
+    let t = MockTransport::new();
+    t.push(Response::StreamFail(
+        429,
+        headers(&[("retry-after", "9")]),
+        vec![r#"{"error":{"type":"rate_lim"#],
+        Error::Transport(TransportError::Io("body truncated".into())),
+    ));
+    let error = match openai_adapter(t, "openai")
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected a provider error"),
+    };
+    assert_refusal(&error, FailureClass::RateLimited, Some(9_000));
+}
+
+#[tokio::test]
+async fn anthropic_stream_error_body_failure_keeps_response_metadata() {
+    let t = MockTransport::new();
+    t.push(Response::StreamFail(
+        429,
+        headers(&[("retry-after", "4")]),
+        vec![r#"{"error":{"type":"rate_lim"#],
+        Error::Transport(TransportError::Io("body truncated".into())),
+    ));
+    let error = match anthropic_adapter(t)
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected a provider error"),
+    };
+    assert_refusal(&error, FailureClass::RateLimited, Some(4_000));
 }
 
 #[test]

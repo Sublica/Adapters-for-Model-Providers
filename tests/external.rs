@@ -310,6 +310,67 @@ async fn chat_stream_decodes_delta_usage_and_finished() {
 }
 
 #[tokio::test]
+async fn eof_with_open_tool_call_reports_incomplete_tool_calls() {
+    // The process exits after starting a tool call without a protocol
+    // terminal event: the unfinished call must not be silently closed —
+    // normalization reports `incomplete_tool_calls`.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"tool_call\",\"id\":\"call-7\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::ToolCallStarted { id, name, .. } if id == "call-7" && name == "lookup"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Interrupted {
+            cause: InterruptCause::UnexpectedEof,
+            incomplete_tool_calls: true
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Finished { .. }))
+    );
+}
+
+#[tokio::test]
+async fn eof_with_open_text_reports_complete_tool_call_state() {
+    // Same truncation but only a text part is open: interrupted, and
+    // `incomplete_tool_calls` stays false.
+    let (proc, _h) = ScriptProcess::new(vec!["{\"type\":\"delta\",\"text\":\"Hel\"}\n"], 0);
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Interrupted {
+            cause: InterruptCause::UnexpectedEof,
+            incomplete_tool_calls: false
+        }
+    )));
+}
+
+#[tokio::test]
 async fn jsonl_line_split_mid_line_is_reassembled() {
     // One JSON line split inside a string token across two chunks.
     let (proc, _h) = ScriptProcess::new(

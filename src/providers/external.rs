@@ -1074,6 +1074,9 @@ struct ProcessSession {
     by_wire: BTreeMap<u32, u32>,
     /// Canonical index → kind for currently open parts.
     open: BTreeMap<u32, PartKind>,
+    /// The protocol emitted its own terminal event (`Finished` or
+    /// `Interrupted`): open parts close out normally at EOF.
+    terminated: bool,
     next_index: u32,
     /// Bounded tail of raw output for error diagnostics.
     tail: Vec<u8>,
@@ -1101,6 +1104,7 @@ impl ProcessSession {
             slots: BTreeMap::new(),
             by_wire: BTreeMap::new(),
             open: BTreeMap::new(),
+            terminated: false,
             next_index: 0,
             tail: Vec::new(),
             eof: false,
@@ -1293,7 +1297,12 @@ impl ProcessSession {
                     arguments,
                 });
             }
-            other => self.pending.push_back(other),
+            other => {
+                if other.is_terminal() {
+                    self.terminated = true;
+                }
+                self.pending.push_back(other);
+            }
         }
     }
 
@@ -1369,8 +1378,14 @@ impl ProcessSession {
                 }
             }
         }
-        for (index, _) in std::mem::take(&mut self.open) {
-            self.pending.push_back(StreamEvent::PartFinished { index });
+        // A process that exited without a protocol terminator leaves
+        // tool calls unfinished: keep them open so the interruption can
+        // report incomplete arguments. Text and other delivered parts
+        // are final and still close.
+        for (index, kind) in std::mem::take(&mut self.open) {
+            if self.terminated || kind != PartKind::ToolCall {
+                self.pending.push_back(StreamEvent::PartFinished { index });
+            }
         }
         self.by_wire.clear();
         self.slots.clear();

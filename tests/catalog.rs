@@ -660,3 +660,21 @@ fn oci_has_one_openai_compatible_authority() {
         assert!(!target.base_url.as_str().contains("20231130"));
     }
 }
+
+#[tokio::test]
+async fn oci_advertises_only_the_auth_its_adapter_serves() {
+    // The bound adapter is OpenAI-compatible and rejects
+    // `Credential::Cloud`; the profile must not advertise an auth mode
+    // nothing can serve.
+    let catalog = Catalog::default();
+    let profile = catalog.resolve("oracle").unwrap();
+    assert!(!profile.auth.contains(&AuthSpec::CloudIdentity));
+
+    // Binding through the alias with the key the client holds works.
+    let (client, _) = client();
+    let adapter = client
+        .bind_provider("oracle", None, None, AuthKind::ApiKey)
+        .unwrap();
+    assert_eq!(adapter.target().provider.as_str(), "oci");
+    assert_eq!(adapter.target().protocol, Protocol::OpenAiChatCompletions);
+}

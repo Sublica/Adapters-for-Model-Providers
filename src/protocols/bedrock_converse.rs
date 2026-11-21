@@ -757,6 +757,10 @@ pub struct ConverseStreamDecoder {
     parts: HashMap<u64, u32>,
     opened: HashSet<u64>,
     next_part: u32,
+    /// Stop reason seen at `messageStop`, held until the `metadata`
+    /// frame (or end of stream) so `Finished` stays the terminal event
+    /// after usage. `Some(None)` marks a `messageStop` with no reason.
+    pending_stop: Option<Option<StopReason>>,
 }
 
 impl ConverseStreamDecoder {
@@ -784,6 +788,17 @@ impl ConverseStreamDecoder {
             out.push(StreamEvent::PartStarted { index, kind });
         }
         index
+    }
+
+    /// End of stream: release a stop reason held at `messageStop` when
+    /// the stream ended before `metadata` supplied usage. With nothing
+    /// held the truncation reports itself as an interruption.
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        if let Some(stop) = self.pending_stop.take() {
+            out.push(StreamEvent::Finished { stop });
+        }
+        out
     }
 
     /// One decoded frame → zero or more canonical events.
@@ -841,9 +856,11 @@ impl ConverseStreamDecoder {
                 }
             }
             "messageStop" => {
-                out.push(StreamEvent::Finished {
-                    stop: v["stopReason"].as_str().map(stop_reason),
-                });
+                // Hold the stop reason: the following `metadata` frame
+                // supplies usage, and a terminal `Finished` emitted here
+                // would make that accounting unreachable for consumers
+                // that stop at the terminal event.
+                self.pending_stop = Some(v["stopReason"].as_str().map(stop_reason));
             }
             "metadata" => {
                 let mut usage = decode_usage(&v["usage"]);
@@ -855,6 +872,9 @@ impl ConverseStreamDecoder {
                     }
                 }
                 out.push(StreamEvent::Usage(usage));
+                if let Some(stop) = self.pending_stop.take() {
+                    out.push(StreamEvent::Finished { stop });
+                }
             }
             _ => {
                 // Unknown event types are preserved verbatim.
@@ -1015,6 +1035,8 @@ impl Stream for ConverseEventStream {
                     if let Err(e) = self.frames.finish() {
                         self.terminal = Some(e);
                     }
+                    let events = self.events.finish();
+                    self.pending.extend(events);
                 }
                 Poll::Pending => return Poll::Pending,
             }

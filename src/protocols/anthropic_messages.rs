@@ -468,9 +468,13 @@ pub fn http_error_with_headers(status: u16, headers: &http::HeaderMap, body: &[u
 pub struct MessagesStreamDecoder {
     parts: HashMap<u64, u32>,
     next_part: u32,
-    /// A terminal event was already emitted; `message_stop` must not
-    /// duplicate it.
-    finished: bool,
+    /// Stop reason seen in `message_delta`, held until `message_stop`
+    /// releases it so `Finished` stays the terminal event after the
+    /// usage that accompanies it.
+    pending_stop: Option<StopReason>,
+    /// A `Finished` event was already emitted; a later terminal frame
+    /// or `finish` must not duplicate it.
+    finished_emitted: bool,
 }
 
 impl MessagesStreamDecoder {
@@ -488,6 +492,15 @@ impl MessagesStreamDecoder {
         self.next_part += 1;
         self.parts.insert(wire_index, i);
         i
+    }
+
+    /// Emit the one terminal event, releasing any stop reason
+    /// `message_delta` held back.
+    fn emit_finished(&mut self, out: &mut Vec<StreamEvent>) {
+        out.push(StreamEvent::Finished {
+            stop: self.pending_stop.take(),
+        });
+        self.finished_emitted = true;
     }
 }
 
@@ -608,23 +621,24 @@ impl crate::transport::SseEventDecoder for MessagesStreamDecoder {
                 }
             }
             "message_delta" => {
-                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
-                    self.finished = true;
-                    out.push(StreamEvent::Finished {
-                        stop: Some(stop_reason(reason)),
-                    });
-                }
+                // Usage precedes the terminal event: consumers that stop
+                // at `Finished` would lose accounting emitted after it.
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     out.push(StreamEvent::Usage(decode_usage(u)));
                 }
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    // Hold the stop reason: `message_stop` releases it
+                    // as the one terminal event, after any accounting
+                    // still in flight.
+                    self.pending_stop = Some(stop_reason(reason));
+                }
             }
             "message_stop" => {
-                // Some providers omit `stop_reason` from `message_delta`.
-                // `message_stop` is still the provider's terminal frame, so
-                // end cleanly instead of reporting an interruption.
-                if !self.finished {
-                    self.finished = true;
-                    out.push(StreamEvent::Finished { stop: None });
+                // The provider's terminal frame releases the held stop
+                // reason; providers that omit `stop_reason` from
+                // `message_delta` still end cleanly with `stop: None`.
+                if !self.finished_emitted {
+                    self.emit_finished(&mut out);
                 }
             }
             "ping" => {}
@@ -640,5 +654,12 @@ impl crate::transport::SseEventDecoder for MessagesStreamDecoder {
             }
         }
         Ok(out)
+    }
+
+    /// End of stream before `message_stop` is truncation, not a clean
+    /// end — even a held stop reason does not make the turn complete.
+    /// Emitting nothing lets the normalizer report `Interrupted`.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        Vec::new()
     }
 }
