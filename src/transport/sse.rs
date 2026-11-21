@@ -122,14 +122,25 @@ impl SseDecoder {
         std::mem::take(&mut self.pending)
     }
 
-    /// End of stream: flush a trailing frame that had no terminator.
-    pub fn finish(&mut self) -> Vec<SseEvent> {
+    /// End of stream. Leftover bytes are a frame cut in the middle of
+    /// its bytes, never a complete event — a stream cut after
+    /// `data: [DONE]` but before the blank-line delimiter must not
+    /// reach the provider decoder as a terminator, so the residual is
+    /// refused as a truncation instead of being dispatched. Residue
+    /// that holds no event (blank lines or a severed heartbeat) is
+    /// not a frame and ends cleanly.
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, Error> {
         self.scan = 0;
         let frame = std::mem::take(&mut self.buf);
         if frame.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        parse_frame(&frame).into_iter().collect()
+        if parse_frame(&frame).is_some() {
+            return Err(Error::UpstreamProtocol(
+                "stream ended inside an SSE frame".into(),
+            ));
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -217,7 +228,8 @@ pub struct SseStream {
     inner: DynStream<'static, bytes::Bytes>,
     decoder: SseDecoder,
     pending: VecDeque<SseEvent>,
-    /// A cap violation queued behind the frames decoded before it.
+    /// A cap violation or truncation queued behind the frames decoded
+    /// before it.
     terminal: Option<Error>,
     finished: bool,
 }
@@ -262,8 +274,13 @@ impl Stream for SseStream {
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                 Poll::Ready(None) => {
                     self.finished = true;
-                    let events = self.decoder.finish();
-                    self.pending.extend(events);
+                    match self.decoder.finish() {
+                        // Frames already decoded deliver first; a
+                        // severed residual ends the stream on the
+                        // truncation error behind them.
+                        Ok(events) => self.pending.extend(events),
+                        Err(e) => self.terminal = Some(e),
+                    }
                 }
                 Poll::Pending => return Poll::Pending,
             }

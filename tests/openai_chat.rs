@@ -297,6 +297,46 @@ async fn chat_stream_decodes_reasoning_text_toolcalls_and_usage() {
 }
 
 #[tokio::test]
+async fn a_severed_done_frame_reports_truncation_not_success() {
+    // The response is cut after `data: [DONE]` but before the
+    // blank-line delimiter: the residual bytes are a truncated frame,
+    // never a terminator. Complete events decoded before the cut still
+    // deliver, then the stream ends on the truncation — not Finished.
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        "data: [DONE]"
+    );
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![sse]));
+    let a = adapter(t);
+    let mut stream = a
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+
+    let mut text = String::new();
+    loop {
+        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            Some(Ok(StreamEvent::TextDelta { text: delta, .. })) => text.push_str(&delta),
+            Some(Ok(StreamEvent::Finished { .. })) => {
+                panic!("a severed terminator reported success")
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                assert_eq!(
+                    e.interrupt_cause(),
+                    Some(InterruptCause::TruncatedFrame),
+                    "{e:?}"
+                );
+                break;
+            }
+            None => panic!("a severed terminator ended the stream cleanly"),
+        }
+    }
+    assert_eq!(text, "Hello");
+}
+
+#[tokio::test]
 async fn chat_stream_surfaces_provider_error_body() {
     let t = MockTransport::new();
     t.push(Response::Json(
@@ -357,10 +397,20 @@ fn sse_decoder_handles_crlf_and_split_frames() {
     // Multi-line data joins with newline.
     let ev = dec.feed(b"data: x\ndata: y\n\n").unwrap().pop().unwrap();
     assert_eq!(ev.data, "x\ny");
-    // A trailing unterminated frame flushes on finish.
+    // A trailing unterminated frame is a truncation, not an event:
+    // `data: [DONE]` severed before its blank line must never reach a
+    // provider decoder as a terminator.
     assert!(dec.feed(b"data: tail").unwrap().is_empty());
-    let ev = dec.finish().pop().unwrap();
-    assert_eq!(ev.data, "tail");
+    match dec.finish() {
+        Err(e @ Error::UpstreamProtocol(_)) => {
+            assert_eq!(e.interrupt_cause(), Some(InterruptCause::TruncatedFrame));
+        }
+        other => panic!("expected a truncation error, got {other:?}"),
+    }
+    // A severed heartbeat holds no event: the residue ends cleanly.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(b": keep-alive").unwrap().is_empty());
+    assert!(dec.finish().unwrap().is_empty());
 }
 
 #[test]
@@ -391,7 +441,7 @@ fn sse_decoder_bounds_residual_frame_memory_after_draining_frames() {
     let events = dec.feed(&chunk).unwrap();
     assert_eq!(events.len(), count);
     assert_eq!(events[0].data, "x");
-    assert!(dec.finish().is_empty());
+    assert!(dec.finish().unwrap().is_empty());
 
     // A separator split across three feeds still frames correctly; the
     // scan cursor backs up to the incomplete `\n` lookahead.

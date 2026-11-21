@@ -123,10 +123,21 @@ pub struct ToolCallCapability {
 pub struct CapabilityMatrix {
     /// Native protocol family this matrix describes.
     pub protocol: Protocol,
-    /// Operation families the adapter implements natively. A family absent
-    /// here returns [`crate::Error::Unsupported`] rather than being emulated
+    /// Operation families the adapter implements natively through their
+    /// synchronous methods. A family absent here has no synchronous
+    /// entry point; a family that runs only as an asynchronous job is
+    /// in [`Self::job_operations`] instead. Listing a family in neither
+    /// returns [`crate::Error::Unsupported`] rather than emulating it
     /// through chat.
     pub operations: Vec<OperationKind>,
+    /// Operation families the adapter accepts through `submit_job`,
+    /// `job_state` and `cancel_job`. A family may appear here alone
+    /// (Gemini video is job-only) or beside `operations` (OpenAI chat
+    /// and embed also run as batch jobs) — the two lists name distinct
+    /// entry points, so a gateway can pick the runnable one instead of
+    /// calling a synchronous method that reports `Unsupported`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub job_operations: Vec<OperationKind>,
     /// Native wire parameters accepted by the target, keyed by wire name.
     /// Nested provider parameters use dotted paths
     /// (`generationConfig.topK`).
@@ -177,9 +188,16 @@ impl CapabilityMatrix {
         self.parameters.contains_key(name)
     }
 
-    /// Whether the adapter implements this operation family.
+    /// Whether the adapter implements this operation family through
+    /// its synchronous method.
     pub fn supports_operation(&self, operation: OperationKind) -> bool {
         self.operations.contains(&operation)
+    }
+
+    /// Whether the adapter accepts this operation family through the
+    /// asynchronous job surface (`submit_job`/`job_state`/`cancel_job`).
+    pub fn supports_job_operation(&self, operation: OperationKind) -> bool {
+        self.job_operations.contains(&operation)
     }
 
     /// The input modalities `operation` accepts: its own declared set
@@ -240,6 +258,7 @@ fn empty(protocol: &Protocol) -> CapabilityMatrix {
     CapabilityMatrix {
         protocol: protocol.clone(),
         operations: Vec::new(),
+        job_operations: Vec::new(),
         parameters: BTreeMap::new(),
         input_modalities: BTreeSet::new(),
         output_modalities: BTreeSet::new(),
@@ -275,9 +294,13 @@ fn openai_chat() -> CapabilityMatrix {
         OperationKind::Moderate,
         OperationKind::Image,
         OperationKind::Audio,
-        OperationKind::Batch,
         OperationKind::Realtime,
     ];
+    // The batch surface runs chat and embed through `submit_job` —
+    // the asynchronous entry point, listed separately so a gateway
+    // does not look for a synchronous `batch` method that does not
+    // exist.
+    m.job_operations = vec![OperationKind::Chat, OperationKind::Embed];
     params(
         &mut m,
         &[
@@ -367,9 +390,13 @@ fn openai_responses() -> CapabilityMatrix {
         OperationKind::Moderate,
         OperationKind::Image,
         OperationKind::Audio,
-        OperationKind::Batch,
         OperationKind::Realtime,
     ];
+    // The batch surface runs chat and embed through `submit_job` —
+    // the asynchronous entry point, listed separately so a gateway
+    // does not look for a synchronous `batch` method that does not
+    // exist.
+    m.job_operations = vec![OperationKind::Chat, OperationKind::Embed];
     params(
         &mut m,
         &[
@@ -499,12 +526,12 @@ fn anthropic_messages() -> CapabilityMatrix {
 
 fn gemini_generate() -> CapabilityMatrix {
     let mut m = empty(&Protocol::GeminiGenerateContent);
-    m.operations = vec![
-        OperationKind::Chat,
-        OperationKind::Image,
-        OperationKind::Video,
-        OperationKind::Batch,
-    ];
+    // Veo video runs as a long-running job (`predictLongRunning` via
+    // `submit_job`/`job_state`); the synchronous `video` method is
+    // Unsupported, so the family is advertised on the job surface
+    // alone. No batch surface exists on this adapter.
+    m.operations = vec![OperationKind::Chat, OperationKind::Image];
+    m.job_operations = vec![OperationKind::Video];
     params(
         &mut m,
         &[

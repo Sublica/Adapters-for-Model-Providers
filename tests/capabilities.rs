@@ -285,6 +285,34 @@ fn capability_matrix_exposes_each_protocols_native_surface() {
 }
 
 #[test]
+fn asynchronous_operations_are_advertised_on_the_job_surface() {
+    // Gemini video has no synchronous entry point: `video()` returns
+    // Unsupported and Veo runs as a long-running job through
+    // `submit_job`/`job_state`. The family belongs on the job surface
+    // only, so a gateway selects the runnable entry point instead of
+    // calling a synchronous method that refuses.
+    let (gemini, _) = bind("google", Protocol::GeminiGenerateContent, &no_vars());
+    let m = gemini.capabilities();
+    assert!(!m.supports_operation(OperationKind::Video));
+    assert!(m.supports_job_operation(OperationKind::Video));
+    assert!(!m.supports_operation(OperationKind::Batch));
+    assert!(!m.supports_job_operation(OperationKind::Batch));
+
+    // OpenAI's batch surface runs chat and embed through `submit_job`:
+    // both families keep their synchronous entry point and are
+    // advertised on the job surface too — distinct lists name distinct
+    // entry points.
+    for protocol in [Protocol::OpenAiChatCompletions, Protocol::OpenAiResponses] {
+        let (openai, _) = bind("openai", protocol, &no_vars());
+        let m = openai.capabilities();
+        assert!(m.supports_operation(OperationKind::Chat));
+        assert!(m.supports_job_operation(OperationKind::Chat));
+        assert!(m.supports_job_operation(OperationKind::Embed));
+        assert!(!m.supports_job_operation(OperationKind::Image));
+    }
+}
+
+#[test]
 fn embedding_input_modalities_are_operation_specific() {
     // The embeddings encoders reject media inputs: an adapter-wide
     // modality set that includes them is the chat shape, not the

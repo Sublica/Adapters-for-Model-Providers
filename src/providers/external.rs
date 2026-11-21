@@ -1307,6 +1307,16 @@ impl ProcessSession {
                     }
                     self.track(ev);
                 }
+                // A terminal the protocol just emitted is held until
+                // the child's exit status is collected — wherever the
+                // frame arrived on the wire. `finish` may still reject
+                // the exit, and a refused exit must not be preceded by
+                // a successful `Finished`. The terminal is always the
+                // last queued event: `track` pushes it after the part
+                // closes it emits.
+                if self.terminated && self.pending.back().is_some_and(StreamEvent::is_terminal) {
+                    self.deferred_terminal = self.pending.pop_back();
+                }
             }
             Err(e) => {
                 // Partial progress survives: decoded events stay queued;
@@ -1535,14 +1545,18 @@ impl ProcessSession {
             }
             _ => {}
         }
-        if self.terminated {
-            // Hold the terminal the trailing frame queued: `finish`
-            // may still reject the exit status, and a refused exit
-            // must not be preceded by a successful `Finished`. The
-            // terminal is always the last queued event — `track`
-            // pushes it after the part closes it emits.
-            self.deferred_terminal = self.pending.pop_back();
-        }
+        self.start_exit_wait();
+    }
+
+    /// Collect the child's natural exit status on a detached thread:
+    /// `wait` is a blocking host call, so the status resolves through
+    /// [`Self::complete_exit`] on a later poll rather than inside
+    /// `poll_next`. Terminating first would overwrite the code with a
+    /// signal, and the protocol's finish hook needs the real code —
+    /// forced shutdown is reserved for cancellation and abandonment.
+    /// Idempotent: a wait already started or a process already reaped
+    /// is left alone.
+    fn start_exit_wait(&mut self) {
         if self.waited || self.exit.is_some() {
             return;
         }
@@ -1550,10 +1564,6 @@ impl ProcessSession {
         let Some(process) = self.process.as_ref().cloned() else {
             return;
         };
-        // Collect the natural exit status on a detached thread:
-        // terminating first would overwrite it with a signal code,
-        // and the protocol's finish hook needs the real code. Forced
-        // shutdown is reserved for cancellation and abandonment.
         let (tx, status) = std::sync::mpsc::channel();
         let waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -1660,9 +1670,25 @@ impl Stream for ProcessSession {
                 return Poll::Ready(Some(Err(e)));
             }
             if self.terminated && self.exit.is_none() {
-                if let Some(terminal) = self.deferred_terminal.take() {
-                    // No exit status is coming — the process is already
-                    // gone — so the held terminal is released now.
+                if self.deferred_terminal.is_some() {
+                    if !self.waited {
+                        // A terminal decoded before the output ended:
+                        // its exit status is still collectible, so it
+                        // waits behind the same detached `wait` the
+                        // EOF path uses rather than ending the turn
+                        // unchecked. Output keeps draining meanwhile —
+                        // a child still writing must not block on a
+                        // full pipe.
+                        self.start_exit_wait();
+                        continue;
+                    }
+                    // No exit status is coming — the process is
+                    // already gone — so the held terminal is released
+                    // now.
+                    let terminal = self
+                        .deferred_terminal
+                        .take()
+                        .expect("deferred terminal checked above");
                     self.pending.push_back(terminal);
                     continue;
                 }

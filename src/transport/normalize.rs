@@ -60,8 +60,8 @@ impl NormalizedStream {
     /// stream can synchronously terminate and reap a child process;
     /// running it inside `poll_next` would block the executor thread
     /// that still owes the caller the terminal event. The job waits
-    /// parked when no worker can start — the blocking destructor
-    /// never runs in place.
+    /// parked until the detached retry can start a worker — the
+    /// blocking destructor never runs in place.
     fn release(&mut self) {
         if let Some(inner) = self.inner.take() {
             crate::detached::run_detached(move || drop(inner));
@@ -278,10 +278,9 @@ mod tests {
             "the upstream destructor ran inside poll_next when no worker could start"
         );
 
-        // The parked job runs once a worker can start: the next
-        // detached job is allowed to spawn one, and it drains the
-        // backlog ahead of itself.
-        crate::detached::run_detached(|| {});
+        // The single parked job drains on its own once the detached
+        // retry can start a worker — no later cleanup job has to
+        // arrive to re-arm the spawn.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !dropped.load(Ordering::SeqCst) {
             assert!(

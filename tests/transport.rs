@@ -130,6 +130,50 @@ async fn cancellation_wakes_a_stalled_response_body() {
 }
 
 #[tokio::test]
+async fn a_refused_response_survives_a_failed_body_read() {
+    // 429 and Retry-After arrive, then the connection dies mid-body:
+    // the buffered send must keep the rejection — status, headers and
+    // the bytes that did arrive — instead of discarding the refusal
+    // for a transport error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = conn.read(&mut buf).await;
+        conn.write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 100\r\n\r\n{\"error\":{\"type\":\"rate_lim",
+        )
+        .await
+        .unwrap();
+        // Dropping the connection truncates the declared body.
+    });
+
+    let transport =
+        ReqwestTransport::with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let res = transport
+        .send(
+            HttpRequest::get(url::Url::parse(&format!("http://{addr}/")).unwrap()),
+            &RequestControl::default(),
+        )
+        .await
+        .expect("a refused response must outlive its failed body");
+    assert_eq!(res.status.as_u16(), 429);
+    assert_eq!(
+        res.headers.get("retry-after").unwrap(),
+        "9",
+        "retry metadata was lost with the failed body"
+    );
+    assert_eq!(
+        &res.body[..],
+        b"{\"error\":{\"type\":\"rate_lim",
+        "the partial body bytes were lost"
+    );
+}
+
+#[tokio::test]
 async fn connect_error_does_not_echo_a_url_query_credential() {
     // Reserve a free port, then drop the listener so the connect is
     // refused deterministically without a real network dependency.

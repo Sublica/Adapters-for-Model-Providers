@@ -316,12 +316,13 @@ async fn chat_writes_one_jsonrpc_request_line() {
     let usage = out.usage.unwrap();
     assert_eq!(usage.input_tokens, Some(5));
     assert_eq!(usage.output_tokens, Some(2));
-    // Exit 0 ran finish → wait observed; drop terminated the process.
+    // Exit 0 ran finish → wait observed; a naturally-exited child is
+    // reaped, never terminated.
     await_reaped(
         || *h.waits.lock().unwrap() >= 1,
         "the detached reaper never collected the process",
     );
-    assert!(*h.terminates.lock().unwrap() >= 1);
+    assert_eq!(*h.terminates.lock().unwrap(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,6 +1100,46 @@ async fn a_refused_exit_status_suppresses_the_queued_finished() {
         }) => assert_eq!(code, "exit:7"),
         other => panic!("expected the refused exit status, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_newline_terminated_done_waits_for_the_refused_exit() {
+    // `done` arrives newline-terminated before EOF: the terminal must
+    // still wait for the child's exit status. Exit 7 ends the stream
+    // on the provider error — not on a `Finished` published ahead of
+    // the status — and the delta decoded before `done` still delivers.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"delta\",\"text\":\"partial\"}\n",
+            "{\"type\":\"done\"}\n",
+        ],
+        7,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let mut stream = a
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+
+    let mut text = String::new();
+    loop {
+        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            Some(Ok(StreamEvent::TextDelta { text: delta, .. })) => text.push_str(&delta),
+            Some(Ok(StreamEvent::Finished { .. })) => {
+                panic!("Finished was published before the exit status")
+            }
+            Some(Ok(_)) => {}
+            Some(Err(Error::Provider {
+                code: Some(code), ..
+            })) => {
+                assert_eq!(code, "exit:7");
+                break;
+            }
+            Some(Err(other)) => panic!("expected the refused exit status, got {other:?}"),
+            None => panic!("a refused exit must not end the stream cleanly"),
+        }
+    }
+    assert_eq!(text, "partial");
 }
 
 #[tokio::test]

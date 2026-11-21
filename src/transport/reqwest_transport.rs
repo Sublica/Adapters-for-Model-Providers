@@ -111,6 +111,19 @@ fn map_reqwest(e: reqwest::Error) -> TransportError {
     }
 }
 
+/// Read a success body to completion: an accepted response is only
+/// meaningful whole, so a mid-body failure surfaces as a transport
+/// error — except caller cancellation, which keeps its own shape.
+async fn strict_body(
+    body: &mut DynStream<'static, bytes::Bytes>,
+) -> Result<Vec<u8>, crate::api::Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    Ok(bytes)
+}
+
 #[async_trait::async_trait]
 impl Transport for ReqwestTransport {
     async fn send(
@@ -123,22 +136,37 @@ impl Transport for ReqwestTransport {
         let headers = res.headers().clone();
         // The body read races cancellation too: once headers arrive the
         // peer can still stall mid-body.
-        let body = {
-            let read = res.bytes();
-            let token = ctrl.cancel.clone();
-            let cancelled = token.cancelled();
-            futures_util::pin_mut!(read, cancelled);
-            match futures_util::future::select(read, cancelled).await {
-                Either::Left((Ok(b), _)) => b,
-                Either::Left((Err(e), _)) => return Err(map_reqwest(e)),
-                Either::Right(((), _)) => return Err(TransportError::Cancelled),
-            }
+        let body = res
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(|e| crate::api::Error::Transport(map_reqwest(e))));
+        let mut body: DynStream<'static, bytes::Bytes> = Box::pin(CancellableBody {
+            inner: Box::pin(body),
+            cancelled: Box::pin(ctrl.cancel.clone().cancelled_owned()),
+            done: false,
+        });
+        let body = if status.is_client_error() || status.is_server_error() {
+            // The rejection already arrived: a mid-body failure must
+            // not erase its status, headers or the bytes that did
+            // arrive — the refusal itself, with its retry metadata,
+            // is the outcome the caller maps. Only caller cancellation
+            // keeps its own shape.
+            crate::transport::drain_error_body(&mut body).await
+        } else {
+            strict_body(&mut body).await
         };
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        match body {
+            Ok(bytes) => Ok(HttpResponse {
+                status,
+                headers,
+                body: bytes.into(),
+            }),
+            Err(crate::api::Error::Cancelled)
+            | Err(crate::api::Error::Transport(TransportError::Cancelled)) => {
+                Err(TransportError::Cancelled)
+            }
+            Err(crate::api::Error::Transport(e)) => Err(e),
+            Err(e) => Err(TransportError::Io(e.to_string())),
+        }
     }
 
     async fn send_stream(

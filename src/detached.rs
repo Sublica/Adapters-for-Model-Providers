@@ -4,12 +4,20 @@
 //! resources; running it inside `poll_next` or teardown would stall
 //! the executor. [`run_detached`] hands such jobs to a worker thread
 //! instead. When a worker cannot be spawned the job waits parked in
-//! the backlog for the worker that can: the fallback is never to run
-//! the job — or the blocking destructor it captured — in place.
+//! the backlog for the worker that can — and a detached retry keeps
+//! re-arming the spawn, so a transient refusal (a momentary thread or
+//! file-descriptor shortage) does not leave the backlog waiting for
+//! the next caller. The fallback is never to run the job — or the
+//! blocking destructor it captured — in place.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How long the detached retry backs off between worker-spawn attempts
+/// after a refusal. Thread creation fails transiently (EMFILE, EAGAIN,
+/// memory pressure), so the retry paces itself instead of spinning.
+const SPAWN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A unit of cleanup work: run once, on a worker thread.
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -19,8 +27,12 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// tests running in parallel on the process-wide queue.
 struct Detached {
     jobs: Mutex<VecDeque<Job>>,
-    /// Whether a worker thread is believed to be draining `jobs`.
+    /// Whether a worker thread is believed to be draining `jobs` — a
+    /// running drainer or a spawn attempt claimed but not yet resolved.
     worker: AtomicBool,
+    /// Whether a detached retry is already pacing spawn attempts, so a
+    /// run of refusals cannot stack up competing retry threads.
+    retry_scheduled: AtomicBool,
     /// Test seam: refuse the next worker spawn for this backlog only.
     #[cfg(test)]
     refuse_spawn: AtomicBool,
@@ -31,6 +43,7 @@ impl Detached {
         Self {
             jobs: Mutex::new(VecDeque::new()),
             worker: AtomicBool::new(false),
+            retry_scheduled: AtomicBool::new(false),
             #[cfg(test)]
             refuse_spawn: AtomicBool::new(false),
         }
@@ -45,9 +58,9 @@ fn state() -> &'static Detached {
 /// Run `job` on a detached worker thread.
 ///
 /// The job is parked in the backlog before a worker is requested, so
-/// a thread-creation failure leaves it waiting for the next worker
-/// rather than dropping its captures in place — a blocking destructor
-/// must never run inside `poll_next`.
+/// a thread-creation failure leaves it waiting for the retry rather
+/// than dropping its captures in place — a blocking destructor must
+/// never run inside `poll_next`.
 pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
     run_detached_in(selected_state(), job);
 }
@@ -77,21 +90,84 @@ fn selected_state() -> &'static Detached {
     state()
 }
 
-/// Spawn the drainer; on failure mark it absent so the next job
-/// retries. Parked jobs are picked up by whichever worker starts
-/// first.
+/// Spawn the drainer; on failure mark it absent and schedule the
+/// detached retry. Parked jobs are picked up by whichever worker
+/// starts first.
 fn spawn_worker(state: &'static Detached) {
+    if !try_spawn_drainer(state) {
+        state.worker.store(false, Ordering::SeqCst);
+        schedule_retry(state);
+    }
+}
+
+/// One drainer-spawn attempt; `false` leaves the caller to release
+/// the worker claim.
+fn try_spawn_drainer(state: &'static Detached) -> bool {
     #[cfg(test)]
     if state.refuse_spawn.swap(false, Ordering::SeqCst) {
-        state.worker.store(false, Ordering::SeqCst);
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("a4mp-detached".into())
+        .spawn(move || drain(state))
+        .is_ok()
+}
+
+/// Keep the spawn attempts coming on a detached retry so a parked
+/// backlog does not stall behind the next cleanup request. At most
+/// one retry paces itself at a time; if even it cannot start, the
+/// backlog still waits for a later caller — nothing else in-process
+/// can re-arm it.
+fn schedule_retry(state: &'static Detached) {
+    if state.retry_scheduled.swap(true, Ordering::SeqCst) {
         return;
     }
     if std::thread::Builder::new()
-        .name("a4mp-detached".into())
-        .spawn(move || drain(state))
+        .name("a4mp-detached-retry".into())
+        .spawn(move || retry_worker(state))
         .is_err()
     {
+        state.retry_scheduled.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Back off, then claim the worker slot and try the spawn again —
+/// while jobs remain parked and no drainer or competing claim owns
+/// the slot. Exiting without a worker re-arms the retry so a refusal
+/// that raced the exit check cannot strand the backlog.
+fn retry_worker(state: &'static Detached) {
+    loop {
+        std::thread::sleep(SPAWN_RETRY_DELAY);
+        if state
+            .jobs
+            .lock()
+            .expect("detached queue poisoned")
+            .is_empty()
+        {
+            break;
+        }
+        // A drainer already running — or a job's own spawn attempt in
+        // flight — owns the slot; its failure schedules a fresh retry.
+        if state.worker.swap(true, Ordering::SeqCst) {
+            break;
+        }
+        if try_spawn_drainer(state) {
+            // `worker` stays set: the drainer clears it on retirement.
+            break;
+        }
         state.worker.store(false, Ordering::SeqCst);
+    }
+    state.retry_scheduled.store(false, Ordering::SeqCst);
+    // A spawn that failed while the flag was still set declined to
+    // schedule; re-check so its parked jobs are not stranded.
+    if !state.worker.load(Ordering::SeqCst)
+        && !state
+            .jobs
+            .lock()
+            .expect("detached queue poisoned")
+            .is_empty()
+    {
+        schedule_retry(state);
     }
 }
 
@@ -137,7 +213,7 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
-    use super::Detached;
+    use super::{Detached, run_detached};
 
     thread_local! {
         /// While set, this thread's `run_detached` jobs enqueue on an
@@ -177,5 +253,31 @@ pub(crate) mod tests {
     /// The backlog `isolate` installed on this thread, if any.
     pub(super) fn isolated_state() -> Option<&'static Detached> {
         ISOLATED.with(|slot| slot.get())
+    }
+
+    #[test]
+    fn a_refused_spawn_retries_until_the_backlog_drains() {
+        // One queued job and a refused worker spawn: the parked job
+        // must drain once the retry can start a worker — without a
+        // second `run_detached` call arriving to re-arm it. An idle
+        // service cannot strand a completed stream's cleanup behind
+        // the next request.
+        let isolated = isolate();
+        isolated.refuse_next_spawn();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        run_detached(move || flag.store(true, Ordering::SeqCst));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "the job ran in place when no worker could start"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked job never ran once a worker could start"
+            );
+            std::thread::yield_now();
+        }
     }
 }
