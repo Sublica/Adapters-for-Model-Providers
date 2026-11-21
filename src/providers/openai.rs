@@ -569,9 +569,20 @@ impl Adapter for OpenAiAdapter {
                 if let Some(file_id) = &batch.error_file_id {
                     let body = self.file_content(file_id, &headers, ctrl).await?;
                     if let Some(row) = openai_data::decode_jsonl(&body)?.into_iter().next() {
-                        let err = &row["error"];
+                        // The row carries the failure in one of two
+                        // shapes: a top-level `error` object, or — with
+                        // `error` null — the provider error captured in
+                        // `response.body.error` next to the HTTP status.
+                        let err = if row["error"].is_object() {
+                            &row["error"]
+                        } else {
+                            &row["response"]["body"]["error"]
+                        };
                         return Ok(JobState::Failed {
-                            code: err["code"].as_str().map(str::to_owned),
+                            code: err["code"]
+                                .as_str()
+                                .or_else(|| err["type"].as_str())
+                                .map(str::to_owned),
                             message: err["message"]
                                 .as_str()
                                 .unwrap_or("batch request failed")

@@ -42,6 +42,11 @@ struct Detached {
     /// running — a live scheduler or a spawn attempt claimed but not
     /// yet resolved.
     scheduler: AtomicBool,
+    /// Set by the scheduler thread itself once it is running. `warm`
+    /// waits on this rather than `scheduler` alone: a claim still
+    /// resolving — or about to fail and release — is not yet a retry
+    /// owner.
+    live: AtomicBool,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
     refuse_spawns: std::sync::atomic::AtomicU32,
@@ -58,6 +63,7 @@ impl Detached {
             retry: Mutex::new(false),
             retry_wake: Condvar::new(),
             scheduler: AtomicBool::new(false),
+            live: AtomicBool::new(false),
             #[cfg(test)]
             refuse_spawns: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -81,14 +87,20 @@ pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
     run_detached_in(selected_state(), job);
 }
 
-/// Start the backlog's scheduler *before* cleanup is queued. Called
-/// when a resource that will park a detached job later (a normalized
-/// stream, a client process session) is created — thread capacity is
-/// normally healthy at that point, so by the time a shortage refuses
-/// the drainer spawn the pacer is already running and observing the
-/// recovery on its own.
+/// Start the backlog's scheduler *before* cleanup is queued — and do
+/// not accept the resource until it is live. Called when a resource
+/// that will park a detached job later (a normalized stream, a client
+/// process session) is created: thread capacity is normally healthy at
+/// that point, so by the time a shortage refuses the drainer spawn the
+/// pacer is already running and observing the recovery on its own.
+/// While the scheduler spawn itself keeps refusing, this thread paces
+/// the attempts — accepting the resource earlier could park its later
+/// cleanup with nobody left to observe recovered capacity.
 pub(crate) fn warm() {
-    ensure_scheduler(selected_state());
+    let state = selected_state();
+    while !(ensure_scheduler(state) && state.live.load(Ordering::SeqCst)) {
+        std::thread::sleep(SPAWN_RETRY_DELAY);
+    }
 }
 
 fn run_detached_in(state: &'static Detached, job: impl FnOnce() + Send + 'static) {
@@ -124,10 +136,11 @@ fn selected_state() -> &'static Detached {
 /// by [`warm`] at resource creation — while capacity is normally
 /// plentiful — and re-attempted on every enqueue and every refusal
 /// until one lands; only a process that can never make another thread
-/// stays unscheduled.
-fn ensure_scheduler(state: &'static Detached) {
+/// stays unscheduled. Returns whether the scheduler is running or a
+/// spawn attempt is still resolving.
+fn ensure_scheduler(state: &'static Detached) -> bool {
     if state.scheduler.swap(true, Ordering::SeqCst) {
-        return;
+        return true;
     }
     #[cfg(test)]
     if state
@@ -136,7 +149,7 @@ fn ensure_scheduler(state: &'static Detached) {
         .is_ok()
     {
         state.scheduler.store(false, Ordering::SeqCst);
-        return;
+        return false;
     }
     if std::thread::Builder::new()
         .name("a4mp-detached-scheduler".into())
@@ -144,7 +157,9 @@ fn ensure_scheduler(state: &'static Detached) {
         .is_err()
     {
         state.scheduler.store(false, Ordering::SeqCst);
+        return false;
     }
+    true
 }
 
 /// Spawn the drainer; on failure mark it absent and signal the
@@ -191,6 +206,7 @@ fn schedule_retry(state: &'static Detached) {
 /// so recovering thread capacity alone wakes it: no new spawn is
 /// needed after the refusal that queued work.
 fn scheduler(state: &'static Detached) {
+    state.live.store(true, Ordering::SeqCst);
     let mut requested = state.retry.lock().expect("retry lock poisoned");
     loop {
         while !*requested {
@@ -281,7 +297,7 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
-    use super::{Detached, run_detached};
+    use super::{Detached, run_detached, warm};
 
     thread_local! {
         /// While set, this thread's `run_detached` jobs enqueue on an
@@ -384,6 +400,34 @@ pub(crate) mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the parked job never ran after repeated refusals"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn cold_start_refusals_recover_through_the_warm_pace() {
+        // Cold-start exhaustion refuses every early scheduler start —
+        // `warm` must not accept the resource while the pacer owns no
+        // live thread, so it paces the spawn in place until one lands.
+        // A drainer refusal afterwards still drains on its own: the
+        // retry owner already exists and no later enqueue is needed.
+        let isolated = isolate();
+        isolated.refuse_scheduler_spawns(3);
+        warm();
+        isolated.refuse_next_spawn();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        run_detached(move || flag.store(true, Ordering::SeqCst));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "the job ran in place when no worker could start"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked job never ran after cold-start refusals"
             );
             std::thread::yield_now();
         }

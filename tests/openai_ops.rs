@@ -808,6 +808,38 @@ async fn job_state_completed_surfaces_error_file_rows() {
 }
 
 #[tokio::test]
+async fn job_state_error_file_decodes_the_nested_http_error() {
+    // A real error-file row carries a null top-level `error`: the
+    // provider failure sits in `response.body.error` next to the
+    // captured HTTP status. Polling must surface its code and message,
+    // not collapse to a generic failure.
+    let t = MockTransport::new();
+    t.push(Response::Json(
+        200,
+        json!({"id":"batch_7","status":"completed","error_file_id":"file-err"}),
+    ));
+    t.push(Response::Text(
+        200,
+        "{\"id\":\"batch_req_1\",\"custom_id\":\"a4mp-0\",\"response\":{\"status_code\":400,\"request_id\":\"req_1\",\"body\":{\"error\":{\"message\":\"reasoning block rejected\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_request\"}}},\"error\":null}\n",
+    ));
+    let a = adapter(t.clone());
+    match a
+        .job_state(&handle("batch_7"), &RequestControl::default())
+        .await
+        .unwrap()
+    {
+        JobState::Failed { code, message } => {
+            assert_eq!(code.as_deref(), Some("invalid_request"));
+            assert_eq!(message, "reasoning block rejected");
+        }
+        other => panic!("expected Failed for the nested HTTP error, got {other:?}"),
+    }
+    let fetch = &t.recorded()[1];
+    assert_eq!(fetch.url.path(), "/v1/files/file-err/content");
+    assert_eq!(fetch.method, http::Method::GET);
+}
+
+#[tokio::test]
 async fn job_state_failed_surfaces_batch_errors() {
     let t = MockTransport::new();
     t.push(Response::Json(
