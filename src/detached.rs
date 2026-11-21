@@ -33,6 +33,14 @@ use crate::api::Error;
 /// spinning.
 const SPAWN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The longest single block the runtime delay task may hold an
+/// executor worker at once: the paced interval is slept in slices no
+/// longer than this, separated by a yield, so the wake source a wait
+/// relies on during a total helper-thread outage never starves a
+/// single-threaded runtime's other work for more than a few
+/// milliseconds at a time.
+const RETRY_DELAY_SLICE: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// A unit of cleanup work: run once, on a worker thread.
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -232,14 +240,16 @@ struct WarmWait {
     /// poll before it spends nothing, so a sustained refusal costs one
     /// attempt round per interval instead of one per wake.
     retry_at: Option<Instant>,
-    /// The same deadline armed on the runtime's own timer — the one
-    /// wake a total helper-thread outage cannot take away, since it
-    /// spawns no thread of ours. `None` outside a tokio runtime: the
-    /// `timers` delivery path stands alone there. A runtime built
-    /// without `enable_time` refuses the arm once — `sleep_until`
-    /// panics in it — and the refusal is kept so later rounds never
-    /// attempt it again.
-    retry_delay: Option<RetryDelay>,
+    /// The same interval paced by a task on the runtime's own queue —
+    /// the one delayed wake a total helper-thread outage cannot take
+    /// away, since a spawned task needs neither a fresh thread of ours
+    /// nor the timer driver. `None` outside a tokio runtime: the
+    /// `timers` delivery path stands alone there. `tokio::time::Sleep`
+    /// cannot serve as this wake: its constructor panics on a runtime
+    /// built without `enable_time`, the time driver has no public
+    /// non-panicking probe, and a panic cannot be recovered in a
+    /// downstream `panic = "abort"` build.
+    retry_delay: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl WarmWait {
@@ -285,20 +295,20 @@ impl std::future::Future for WarmWait {
                 None => waiters.push((self.id, cx.waker().clone())),
             }
         }
-        // Keep the runtime's own deadline wake registered on the
+        // Keep the runtime's own delay wake registered on the
         // current waker while a deferred retry is outstanding: the
         // claim releases spend their wakes before the deadline, and
         // with every helper thread refused nobody is left to deliver
-        // it — this one fires anyway, because the runtime timer
-        // spawns no thread of ours. Its readiness is the deadline
-        // reached: a paused or auto-advanced runtime clock can
-        // complete the delay ahead of the wall clock, and discarding
-        // that completion would leave the retry it schedules with no
-        // wake owner at all.
-        let runtime_due = match self.retry_delay.as_mut() {
-            Some(RetryDelay::Armed(delay)) => delay.as_mut().poll(cx).is_ready(),
-            _ => false,
-        };
+        // it — the spawned delay resolves anyway, because a runtime
+        // task spawns no thread of ours. Its completion is the
+        // deadline reached: the delay is paced on the system clock
+        // alongside the `timers` deadline, so a poll that sees it
+        // resolved has a due retry to run — and a completion the
+        // outage could not consume re-drives it.
+        let runtime_due = self
+            .retry_delay
+            .as_mut()
+            .is_some_and(|delay| std::pin::Pin::new(delay).poll(cx).is_ready());
         // Until a retry owner is confirmed, keep a paced, cancellable
         // retry scheduled: claim the `pacer` slot for this wait's own
         // pacer — `pace_until_live` paces itself and takes the
@@ -360,12 +370,7 @@ impl std::future::Future for WarmWait {
                 // it, on this same deadline cadence.
                 let retry_at = Instant::now() + SPAWN_RETRY_DELAY;
                 self.retry_at = Some(retry_at);
-                // A refused arm is kept: the runtime has no time
-                // driver, so re-arming would panic `sleep_until`
-                // again on every round.
-                if !matches!(self.retry_delay, Some(RetryDelay::Refused)) {
-                    self.retry_delay = arm_retry_delay(retry_at);
-                }
+                self.retry_delay = arm_retry_delay();
                 {
                     let mut timers = self.state.timers.lock().expect("detached timers poisoned");
                     timers.retain(|entry| entry.0.1 != self.id);
@@ -414,35 +419,33 @@ impl Drop for WarmWait {
     }
 }
 
-/// A deferred retry's arm on the runtime's own timer.
-enum RetryDelay {
-    /// The deadline is armed on the runtime's timer wheel.
-    Armed(std::pin::Pin<Box<tokio::time::Sleep>>),
-    /// The runtime has no time driver — `sleep_until` panics in it —
-    /// so the `timers` deadline carries the retry alone. The refusal
-    /// is kept for the wait's lifetime: the arm is never attempted
-    /// twice.
-    Refused,
-}
-
-/// Arm the runtime's own timer at the deferred deadline — the one
-/// wake a total helper-thread outage cannot take away, since the
-/// runtime timer spawns no thread of ours. Outside a tokio runtime
-/// there is no such wake: the `timers` delivery path stands alone
-/// there. A runtime built without `enable_time` panics inside
-/// `sleep_until`: the panic is caught into `Refused` — the request
-/// still reaches the native retry path registered alongside — and
-/// the arm is never attempted twice.
-fn arm_retry_delay(at: Instant) -> Option<RetryDelay> {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return None;
-    }
-    match std::panic::catch_unwind(move || {
-        Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(at)))
-    }) {
-        Ok(delay) => Some(RetryDelay::Armed(delay)),
-        Err(_) => Some(RetryDelay::Refused),
-    }
+/// Arm the deferred retry's wake on the runtime's own task queue —
+/// the one delayed wake a total helper-thread outage cannot take
+/// away: a spawned task needs neither a fresh thread of ours nor the
+/// timer driver, so it resolves on every runtime configuration,
+/// including one built without `enable_time` and a downstream
+/// `panic = "abort"` build. `tokio::time::Sleep` cannot serve: its
+/// constructor panics when the runtime has no time driver, the driver
+/// has no public non-panicking probe, and `catch_unwind` cannot
+/// recover a panic under abort. The delay is paced on the system
+/// clock — a virtual clock cannot be trusted while a paused runtime
+/// may hold it — in bounded slices separated by a yield, so the block
+/// it costs an executor worker stays short and other tasks still run
+/// between slices. Outside a tokio runtime there is no task queue to
+/// arm: the `timers` delivery path stands alone there.
+fn arm_retry_delay() -> Option<tokio::task::JoinHandle<()>> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.spawn(async move {
+        let deadline = Instant::now() + SPAWN_RETRY_DELAY;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(RETRY_DELAY_SLICE));
+            tokio::task::yield_now().await;
+        }
+    }))
 }
 
 /// Test seam: count one pacer spawn attempt — shared or wait-owned —
@@ -1978,10 +1981,9 @@ pub(crate) mod tests {
     #[test]
     fn a_runtime_without_time_still_recovers_on_the_native_timer() {
         // A runtime built without `enable_time` has no timer driver:
-        // arming the runtime deadline there must not panic the
-        // request before the native retry path is even attempted.
-        // The arm is refused once and the `timers` deadline carries
-        // the retry alone.
+        // arming the runtime delay there must not panic the request —
+        // the wake is a spawned task, which needs no driver at all —
+        // and recovery still lands through the retry it re-drives.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime without time failed to build");
@@ -1995,24 +1997,76 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn a_runtime_without_time_recovers_when_thread_capacity_returns() {
+        // No timer driver, and every helper-thread path refused for
+        // the whole outage: the claim releases' wakes are consumed
+        // before the retry deadline, leaving the spawned delay task
+        // as the only wake source — and the outage cannot take it,
+        // since it needs no thread of ours. When capacity returns
+        // mid-wait the delay-driven round lands the pacer, which
+        // claims the scheduler slot in place; recovery needs no
+        // second request or enqueue.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        runtime.block_on(async {
+            let isolated = isolate();
+            let state = isolated.0;
+            isolated.refuse_scheduler_spawns(u32::MAX);
+            isolated.refuse_pacer_spawns(u32::MAX);
+            isolated.refuse_timer_spawns(u32::MAX);
+            // Thread capacity returning mid-wait is the passage of
+            // the outage, not a second request: a runtime task lifts
+            // the refusal counters while the wait stays parked.
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                while std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    tokio::task::yield_now().await;
+                }
+                state.refuse_scheduler_spawns.store(0, Ordering::SeqCst);
+                state.refuse_pacer_spawns.store(0, Ordering::SeqCst);
+                state.refuse_timer_spawns.store(0, Ordering::SeqCst);
+            });
+            // A real-time watchdog bounds the wait: a stall must fail
+            // the test, not hang it.
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let watchdog = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                watchdog.cancel();
+            });
+            warm(&cancel)
+                .await
+                .expect("the wait stayed parked after thread capacity returned");
+        });
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_paused_runtime_clock_still_drives_the_deferred_retry() {
-        // Under a paused runtime clock the delay completes ahead of
-        // the wall-clock deadline — the runtime auto-advances to it
-        // the moment the executor would idle. Its readiness must
-        // drive the retry round it schedules: every helper-thread
-        // path is refused, so discarding the completion leaves
-        // nobody to wake the wait when capacity returns.
+        // Under a paused runtime clock nothing in the deferred retry
+        // may lean on the timer wheel — and it does not: the spawned
+        // delay task paces the deadline on the system clock, so the
+        // round it re-drives lands a pacer once refusals are spent and
+        // that pacer takes the freed scheduler claim in place. The
+        // bound is a real-time watchdog cancellation, not a virtual
+        // timeout: the scheduler's startup is a real OS thread, and a
+        // virtual timeout can auto-advance to its deadline before that
+        // thread ever runs. Synchronizing startup on the wait's own
+        // wake keeps the two clocks out of each other's race.
         let isolated = isolate();
         isolated.refuse_scheduler_spawns(1);
         isolated.refuse_pacer_spawns(3);
         isolated.refuse_timer_spawns(u32::MAX);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            warm(&tokio_util::sync::CancellationToken::new()),
-        )
-        .await
-        .expect("the completed runtime delay never re-drove the retry")
-        .expect("warm-up failed under a paused runtime clock");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let watchdog = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            watchdog.cancel();
+        });
+        warm(&cancel)
+            .await
+            .expect("warm-up never recovered under a paused runtime clock");
     }
 }
