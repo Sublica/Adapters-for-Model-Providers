@@ -7,15 +7,20 @@
 //! the backlog for the worker that can — and a scheduler thread keeps
 //! pacing spawn attempts, so a transient refusal (a momentary thread
 //! or file-descriptor shortage) does not leave the backlog waiting for
-//! the next caller. [`warm`] starts that scheduler as soon as a
-//! resource that will need cleanup is created — while thread capacity
-//! is still healthy — so a shortage at cleanup time finds the pacer
-//! already running. The fallback is never to run the job — or the
-//! blocking destructor it captured — in place.
+//! the next caller. [`warm`] awaits that scheduler's live report
+//! before a resource that will need cleanup is created — while thread
+//! capacity is still healthy — so a shortage at cleanup time finds the
+//! pacer already running. The fallback is never to run the job — or
+//! the blocking destructor it captured — in place.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::task::Waker;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::api::Error;
 
 /// How long the scheduler backs off between worker-spawn attempts
 /// after a refusal. Thread creation fails transiently (EMFILE, EAGAIN,
@@ -45,8 +50,19 @@ struct Detached {
     /// Set by the scheduler thread itself once it is running. `warm`
     /// waits on this rather than `scheduler` alone: a claim still
     /// resolving — or about to fail and release — is not yet a retry
-    /// owner.
+    /// owner. The store is published before `waiters` is drained, so a
+    /// waker registered under that lock either sees `live` or is
+    /// woken — never both missed.
     live: AtomicBool,
+    /// Async `warm` waiters, drained by the scheduler thread once it
+    /// reports `live`. Registration re-checks `live` under this lock,
+    /// which is what closes the check-then-park wake loss.
+    waiters: Mutex<Vec<Waker>>,
+    /// Whether the scheduler-spawn pacer thread is believed to be
+    /// running — a live pacer or a spawn attempt claimed but not yet
+    /// resolving. The pacer owns the scheduler-spawn retry cadence
+    /// that a blocking `warm` used to run on its caller's thread.
+    pacer: AtomicBool,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
     refuse_spawns: std::sync::atomic::AtomicU32,
@@ -64,6 +80,8 @@ impl Detached {
             retry_wake: Condvar::new(),
             scheduler: AtomicBool::new(false),
             live: AtomicBool::new(false),
+            waiters: Mutex::new(Vec::new()),
+            pacer: AtomicBool::new(false),
             #[cfg(test)]
             refuse_spawns: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -87,20 +105,55 @@ pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
     run_detached_in(selected_state(), job);
 }
 
-/// Start the backlog's scheduler *before* cleanup is queued — and do
-/// not accept the resource until it is live. Called when a resource
-/// that will park a detached job later (a normalized stream, a client
-/// process session) is created: thread capacity is normally healthy at
+/// Start the backlog's scheduler *before* the resource it cleans up
+/// exists — and do not accept the resource until the scheduler is
+/// live. Called from an adapter entry point ahead of the resource
+/// that will park a detached job later (a normalized stream's upstream
+/// body, a client process): thread capacity is normally healthy at
 /// that point, so by the time a shortage refuses the drainer spawn the
-/// pacer is already running and observing the recovery on its own.
-/// While the scheduler spawn itself keeps refusing, this thread paces
-/// the attempts — accepting the resource earlier could park its later
-/// cleanup with nobody left to observe recovered capacity.
-pub(crate) fn warm() {
+/// scheduler is already running and observing the recovery on its own.
+///
+/// While the scheduler spawn itself keeps refusing, a dedicated pacer
+/// thread paces the attempts off the executor — the wait must not hold
+/// the caller's thread, because the request would then hold its
+/// already-open resources without observing cancellation, and a
+/// single-threaded runtime would stall. The wait parks on a waker the
+/// scheduler thread raises when it reports `live`; accepting the
+/// resource earlier could park its later cleanup with nobody left to
+/// observe recovered capacity, so only `live` — or cancellation —
+/// ends it.
+pub(crate) async fn warm(cancel: &CancellationToken) -> Result<(), Error> {
     let state = selected_state();
-    while !(ensure_scheduler(state) && state.live.load(Ordering::SeqCst)) {
-        std::thread::sleep(SPAWN_RETRY_DELAY);
+    while !state.live.load(Ordering::SeqCst) {
+        ensure_scheduler(state);
+        ensure_pacer(state);
+        let mut cancelled = Box::pin(cancel.cancelled());
+        let ready = std::future::poll_fn(|cx| {
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(false);
+            }
+            let mut waiters = state.waiters.lock().expect("detached waiters poisoned");
+            if state.live.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(true);
+            }
+            waiters.push(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await;
+        if !ready {
+            return Err(Error::Cancelled);
+        }
     }
+    Ok(())
+}
+
+/// One non-blocking scheduler start, for constructors that will park a
+/// detached job later. Adapter entry points await [`warm`] before the
+/// resource exists; this only gives direct users of a detached-backed
+/// value the same head start — it never waits, so a refused spawn is
+/// left to the enqueue path's pacer.
+pub(crate) fn prewarm() {
+    ensure_scheduler(selected_state());
 }
 
 fn run_detached_in(state: &'static Detached, job: impl FnOnce() + Send + 'static) {
@@ -108,6 +161,7 @@ fn run_detached_in(state: &'static Detached, job: impl FnOnce() + Send + 'static
     // mechanism that itself needs a fresh thread at refusal time
     // shares the shortage it is meant to outlast.
     ensure_scheduler(state);
+    ensure_pacer(state);
     state
         .jobs
         .lock()
@@ -162,6 +216,48 @@ fn ensure_scheduler(state: &'static Detached) -> bool {
     true
 }
 
+/// Start the scheduler-spawn pacer while the scheduler is not yet
+/// `live`. `warm` must not pace that spawn on its caller's thread —
+/// the request has to yield to the executor and stay cancellable — so
+/// the cadence lives on a thread of its own. Once `live` lands the
+/// scheduler never retires, so the pacer exits and is never needed
+/// again.
+fn ensure_pacer(state: &'static Detached) {
+    if state.live.load(Ordering::SeqCst) || state.pacer.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("a4mp-detached-pacer".into())
+        .spawn(move || pacer(state))
+        .is_err()
+    {
+        state.pacer.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The cold-start pacer: retry the scheduler spawn on the usual
+/// cadence until a scheduler thread reports `live`, then retire.
+/// Parked `warm` waiters are woken by the scheduler itself; the pacer
+/// only owes them the spawn attempts.
+fn pacer(state: &'static Detached) {
+    while !state.live.load(Ordering::SeqCst) {
+        ensure_scheduler(state);
+        std::thread::sleep(SPAWN_RETRY_DELAY);
+    }
+    state.pacer.store(false, Ordering::SeqCst);
+}
+
+/// Wake every parked `warm` waiter. Called by the scheduler thread
+/// right after it stores `live` — the store precedes the drain under
+/// the `waiters` lock, so a waker pushed after the store is either in
+/// this drain or sees `live` when it registers.
+fn wake_waiters(state: &Detached) {
+    let waiters = std::mem::take(&mut *state.waiters.lock().expect("detached waiters poisoned"));
+    for waker in waiters {
+        waker.wake();
+    }
+}
+
 /// Spawn the drainer; on failure mark it absent and signal the
 /// scheduler. Parked jobs are picked up by whichever worker starts
 /// first.
@@ -197,6 +293,7 @@ fn schedule_retry(state: &'static Detached) {
     *state.retry.lock().expect("retry lock poisoned") = true;
     state.retry_wake.notify_one();
     ensure_scheduler(state);
+    ensure_pacer(state);
 }
 
 /// The persistent retry scheduler. Signalled on each drainer refusal,
@@ -207,6 +304,7 @@ fn schedule_retry(state: &'static Detached) {
 /// needed after the refusal that queued work.
 fn scheduler(state: &'static Detached) {
     state.live.store(true, Ordering::SeqCst);
+    wake_waiters(state);
     let mut requested = state.retry.lock().expect("retry lock poisoned");
     loop {
         while !*requested {
@@ -405,16 +503,19 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn cold_start_refusals_recover_through_the_warm_pace() {
+    #[tokio::test]
+    async fn cold_start_refusals_recover_through_the_warm_pace() {
         // Cold-start exhaustion refuses every early scheduler start —
         // `warm` must not accept the resource while the pacer owns no
-        // live thread, so it paces the spawn in place until one lands.
-        // A drainer refusal afterwards still drains on its own: the
-        // retry owner already exists and no later enqueue is needed.
+        // live thread, so its wait stays parked while the pacer thread
+        // retries the spawn until one lands. A drainer refusal
+        // afterwards still drains on its own: the retry owner already
+        // exists and no later enqueue is needed.
         let isolated = isolate();
         isolated.refuse_scheduler_spawns(3);
-        warm();
+        warm(&tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("the pacer retries the scheduler spawn until one lands");
         isolated.refuse_next_spawn();
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = ran.clone();

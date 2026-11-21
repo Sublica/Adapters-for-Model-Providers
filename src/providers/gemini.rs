@@ -238,6 +238,12 @@ impl Adapter for GeminiAdapter {
         ctrl: &RequestControl,
     ) -> Result<DynStream<'static, StreamEvent>, Error> {
         self.resolve_media(&mut req, ctrl).await?;
+        // The stream parks its upstream release on the detached backlog:
+        // the scheduler must own a live thread before the body opens,
+        // and the wait has to yield to the executor and honor
+        // cancellation — an open body held across a blocking warm-up
+        // could observe neither.
+        crate::detached::warm(&ctrl.cancel).await?;
         let headers = self.authenticate().await?;
         let body = gemini_generate::build_request(&req)?;
         let mut http = HttpRequest::post_json(self.stream_url(&req.model), body);

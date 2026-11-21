@@ -940,6 +940,12 @@ impl ExternalAdapter {
         self.check_credential().await?;
         let spec = self.protocol.spec(&req.model);
         let frames = self.protocol.encode(req)?;
+        // The session parks a reaper job on the detached backlog at
+        // exit: the scheduler must own a live thread before the child
+        // exists, and the wait has to stay cancellable — a spawned
+        // process held across a blocking warm-up could not be observed
+        // or cancelled while thread creation kept refusing.
+        crate::detached::warm(&ctrl.cancel).await?;
         let process = self.effects.spawn(&spec, ctrl).await?;
         let mut session = ProcessSession::new(process, self.protocol.clone(), ctrl.cancel.clone());
         for frame in frames {
@@ -1154,9 +1160,9 @@ impl ProcessSession {
     ) -> Self {
         let terminator = process.terminator();
         // The session will park a reaper job on the detached backlog at
-        // exit — start the scheduler now, while capacity is healthy, so
-        // a shortage at cleanup finds it already running.
-        crate::detached::warm();
+        // exit — `open_session` already awaited the scheduler's live
+        // report before the spawn, so this is only a non-blocking kick.
+        crate::detached::prewarm();
         Self {
             framing: protocol.framing(),
             process: Some(Arc::new(std::sync::Mutex::new(process))),
@@ -2124,5 +2130,125 @@ mod tests {
             Pin::new(&mut session).poll_next(&mut cx),
             Poll::Ready(None)
         ));
+    }
+
+    // -----------------------------------------------------------------
+    // Adapter-level cold start: scheduler refusals must not hold a
+    // spawned child across an uncancellable wait.
+    // -----------------------------------------------------------------
+
+    /// A transport the external lane never calls; spawn-parity only.
+    struct StubTransport;
+
+    #[async_trait::async_trait]
+    impl Transport for StubTransport {
+        async fn send(
+            &self,
+            _req: crate::transport::HttpRequest,
+            _ctrl: &RequestControl,
+        ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+            Err(crate::transport::TransportError::Io(
+                "external lane sends no HTTP".into(),
+            ))
+        }
+
+        async fn send_stream(
+            &self,
+            _req: crate::transport::HttpRequest,
+            _ctrl: &RequestControl,
+        ) -> Result<crate::transport::StreamingResponse, crate::transport::TransportError> {
+            Err(crate::transport::TransportError::Io(
+                "external lane sends no HTTP".into(),
+            ))
+        }
+    }
+
+    /// Stub effect host: records every `ProcessSpec` and hands out the
+    /// one scripted process — the same shape the lane's integration
+    /// fixtures use.
+    struct StubEffects {
+        next: Mutex<Option<StubProcess>>,
+        specs: Mutex<Vec<ProcessSpec>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EffectHost for StubEffects {
+        async fn spawn(
+            &self,
+            spec: &ProcessSpec,
+            _ctrl: &RequestControl,
+        ) -> Result<Box<dyn Process>, Error> {
+            self.specs.lock().unwrap().push(spec.clone());
+            self.next
+                .lock()
+                .unwrap()
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Process>)
+                .ok_or_else(|| Error::Unsupported("no scripted process".into()))
+        }
+    }
+
+    /// A bound `ExternalAdapter` over the stubs, plus the effects
+    /// handle for spawn assertions.
+    fn adapter_with(process: StubProcess) -> (ExternalAdapter, Arc<StubEffects>) {
+        let effects = Arc::new(StubEffects {
+            next: Mutex::new(Some(process)),
+            specs: Mutex::new(Vec::new()),
+        });
+        let adapter = ExternalAdapter::new(
+            ServiceTarget::new(
+                "stub",
+                Protocol::Other("stub".into()),
+                url::Url::parse("https://agent.invalid/").unwrap(),
+            ),
+            AuthKind::External {
+                client: "stub".into(),
+            },
+            Arc::new(StubTransport),
+            Arc::new(crate::auth::NoCredentials),
+            effects.clone(),
+            Arc::new(JsonLinesProtocol::new("stub", "", "stub")),
+        )
+        .expect("the stub adapter binds");
+        (adapter, effects)
+    }
+
+    #[test]
+    fn cold_start_scheduler_refusals_cancel_before_the_spawn() {
+        // Repeated scheduler-spawn refusals park `chat_stream` inside
+        // the detached warm-up: the request yields to the executor
+        // instead of sleeping on it, so cancellation still lands and
+        // the child is never spawned while no retry owner exists.
+        let isolated = crate::detached::tests::isolate();
+        // Enough refusals that the pacer's 50ms cadence cannot land a
+        // scheduler between the two polls below; the few dozen left
+        // over expire on their own once the test returns.
+        isolated.refuse_scheduler_spawns(64);
+        let (adapter, effects) = adapter_with(StubProcess {
+            handle: Arc::new(StubHandle::default()),
+            chunks: VecDeque::new(),
+            exit: 0,
+        });
+        let ctrl = RequestControl::default();
+        let mut request = Box::pin(adapter.chat_stream(ChatRequest::default(), &ctrl));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(
+            request.as_mut().poll(&mut cx).is_pending(),
+            "a refused cold start parked on the caller instead of yielding"
+        );
+        ctrl.cancel.cancel();
+        match request.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(Error::Cancelled)) => {}
+            Poll::Ready(Err(e)) => panic!("expected cancellation, got {e:?}"),
+            Poll::Ready(Ok(_)) | Poll::Pending => {
+                panic!("the request ignored cancellation while no scheduler could start")
+            }
+        }
+        assert!(
+            effects.specs.lock().unwrap().is_empty(),
+            "the child was spawned before the scheduler owned a live thread"
+        );
     }
 }
