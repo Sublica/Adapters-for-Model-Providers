@@ -2756,14 +2756,16 @@ pub(crate) mod tests {
                 let _guard = runtime_a.enter();
                 drop(wait);
             }
+            while isolated.armed_driver() != Some(runtime_b.handle().id()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
+                );
+                tokio::task::yield_now().await;
+            }
             assert!(
                 isolated.delay_armed(),
                 "a drop on a stopped runtime retired the fallback a parked wait needs"
-            );
-            assert_eq!(
-                isolated.delay_attempts(),
-                2,
-                "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
             );
             // Thread capacity returning mid-wait is the passage of
             // the outage, not a second request: the fallback on B
@@ -2892,12 +2894,16 @@ pub(crate) mod tests {
                 assert!(wait.as_mut().poll(&mut cx).is_pending());
                 wait
             };
-            assert_eq!(isolated.delay_attempts(), 3);
+            assert_eq!(
+                isolated.armed_driver(),
+                Some(runtime_c.handle().id()),
+                "the fallback did not follow the last driving poll"
+            );
             // Dropping C's last wait must not send the arm to the
             // earliest deadline's stopped driver on A: the wake lets
             // B's parked wait re-take it.
             drop(wait_c);
-            while isolated.delay_attempts() < 4 {
+            while isolated.armed_driver() != Some(runtime_b.handle().id()) {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the fallback never reached the driven runtime"

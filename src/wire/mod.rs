@@ -439,9 +439,12 @@ mod tests {
         // owner is live.
         let isolated = crate::detached::tests::isolate();
         // Enough refusals that no retry thread can land between the
-        // two polls below; the leftovers expire with the test.
+        // two polls below; the leftovers expire with the test. The
+        // timer is refused too: left running it would take the freed
+        // scheduler claim in place and resolve the wait mid-poll.
         isolated.refuse_scheduler_spawns(64);
         isolated.refuse_pacer_spawns(64);
+        isolated.refuse_timer_spawns(64);
         let opened = Arc::new(AtomicUsize::new(0));
         let adapter = RecordingAdapter {
             target: ServiceTarget::new(
