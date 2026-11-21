@@ -17,7 +17,7 @@
 //! dedicated one.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Waker;
@@ -43,6 +43,32 @@ const RETRY_DELAY_SLICE: std::time::Duration = std::time::Duration::from_millis(
 
 /// A unit of cleanup work: run once, on a worker thread.
 type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Deferred arm retries: one deadline and one driving-runtime record
+/// per parked `warm` wait. The runtime is recorded because a spawned
+/// task suspends with the runtime that owns it — the shared fallback
+/// delay must stay owned by a runtime that is actually driving a
+/// pending wait, never by whichever context a reconcile last ran in:
+/// a `Drop` on a stopped runtime must not move the arm to a task that
+/// can never fire and strand the waits still parked.
+struct Deferred {
+    /// (deadline, wait id), at most one entry per wait — the retry
+    /// cadence the timer thread and the shared fallback deliver.
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    /// The runtime that last drove each deferred wait's poll,
+    /// refreshed at each deferred round and absent for a wait polled
+    /// outside tokio.
+    runtimes: BTreeMap<u64, tokio::runtime::Handle>,
+}
+
+impl Deferred {
+    const fn new() -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            runtimes: BTreeMap::new(),
+        }
+    }
+}
 
 /// One detached backlog and its worker bookkeeping. Tests can run an
 /// isolated instance so a spawn-refusal seam never starves jobs from
@@ -95,7 +121,7 @@ struct Detached {
     /// — so the retry cadence costs no thread of its own. `Drop`
     /// withdraws the wait's entry, so a cancelled wait leaves no
     /// registration behind.
-    timers: Mutex<BinaryHeap<Reverse<(Instant, u64)>>>,
+    timers: Mutex<Deferred>,
     /// Signals `timers` changes to the timer thread.
     timer_wake: Condvar,
     /// Whether the arm-retry timer is believed running — a live timer
@@ -119,10 +145,12 @@ struct Detached {
     /// makes it obsolete. A delay per parked wait would instead let
     /// N tasks each hold an executor worker for consecutive slices
     /// and starve unrelated work and cancellation between them. The
-    /// task belongs to the runtime that armed it — a spawned task
-    /// suspends with its runtime, so a reconcile running elsewhere
-    /// hands the arm to a task its own runtime can drive instead of
-    /// parking behind one that can never fire again.
+    /// task belongs to a runtime that is driving a pending wait — a
+    /// spawned task suspends with its runtime, so a wait's own poll
+    /// hands the arm to the runtime driving it, and a reconcile no
+    /// wait is driving hands it to the runtime the deadline's owner
+    /// recorded instead of parking the waits behind one that can
+    /// never fire again.
     runtime_delay: Mutex<Option<RuntimeDelay>>,
     /// Test seam: refuse the next N drainer spawns on this backlog.
     #[cfg(test)]
@@ -163,7 +191,7 @@ impl Detached {
             waiters: Mutex::new(Vec::new()),
             next_waiter: AtomicU64::new(0),
             pacer: AtomicBool::new(false),
-            timers: Mutex::new(BinaryHeap::new()),
+            timers: Mutex::new(Deferred::new()),
             timer_wake: Condvar::new(),
             timer: AtomicBool::new(false),
             #[cfg(test)]
@@ -388,11 +416,12 @@ impl std::future::Future for WarmWait {
                     // deferred registration behind it is obsolete:
                     // withdraw it rather than let the timer deliver a
                     // wake that spends a poll for nothing.
-                    self.state
-                        .timers
-                        .lock()
-                        .expect("detached timers poisoned")
-                        .retain(|entry| entry.0.1 != self.id);
+                    {
+                        let mut timers =
+                            self.state.timers.lock().expect("detached timers poisoned");
+                        timers.heap.retain(|entry| entry.0.1 != self.id);
+                        timers.runtimes.remove(&self.id);
+                    }
                     self.state.timer_wake.notify_one();
                 }
                 if !self.armed {
@@ -410,8 +439,21 @@ impl std::future::Future for WarmWait {
                 self.retry_at = Some(retry_at);
                 {
                     let mut timers = self.state.timers.lock().expect("detached timers poisoned");
-                    timers.retain(|entry| entry.0.1 != self.id);
-                    timers.push(Reverse((retry_at, self.id)));
+                    timers.heap.retain(|entry| entry.0.1 != self.id);
+                    timers.heap.push(Reverse((retry_at, self.id)));
+                    // The fallback's wake must live where a pending
+                    // wait is driven: record the runtime this poll
+                    // ran on so a later reconcile — a `Drop` on a
+                    // foreign or stopped runtime — keeps the arm
+                    // with a driver that can still fire it.
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => {
+                            timers.runtimes.insert(self.id, handle);
+                        }
+                        Err(_) => {
+                            timers.runtimes.remove(&self.id);
+                        }
+                    }
                 }
                 self.state.timer_wake.notify_one();
                 ensure_timer(self.state);
@@ -423,8 +465,9 @@ impl std::future::Future for WarmWait {
         // them, retired the moment one can. The wait registers nothing
         // on the task itself: the task's completion wakes every parked
         // wait and each wait's own deadline gate decides whether it
-        // spends a round.
-        reconcile_runtime_delay(self.state);
+        // spends a round. This poll's runtime is the driving context
+        // the arm must be owned by.
+        reconcile_runtime_delay(self.state, tokio::runtime::Handle::try_current().ok());
         // A failed arm may have drained this registration through the
         // failure wake — keep exactly one entry parked, and re-check
         // `live` under the lock so a landing scheduler cannot pass.
@@ -455,17 +498,19 @@ impl Drop for WarmWait {
             .retain(|entry| entry.0 != self.id);
         // Withdraw the deferred retry too: a dropped wait leaves no
         // `timers` registration behind for the timer to service.
-        self.state
-            .timers
-            .lock()
-            .expect("detached timers poisoned")
-            .retain(|entry| entry.0.1 != self.id);
+        {
+            let mut timers = self.state.timers.lock().expect("detached timers poisoned");
+            timers.heap.retain(|entry| entry.0.1 != self.id);
+            timers.runtimes.remove(&self.id);
+        }
         self.state.timer_wake.notify_one();
         // Withdraw the wait's share of the fallback wake too: with no
         // parked deadline left — or a native timer back in charge —
         // the shared task is aborted rather than left to fire a stale
-        // wake after its waiters already finished.
-        reconcile_runtime_delay(self.state);
+        // wake after its waiters already finished. This drop's own
+        // context never claims the arm: the reconcile leaves it with
+        // a runtime that is driving a pending wait.
+        reconcile_runtime_delay(self.state, None);
     }
 }
 
@@ -510,11 +555,12 @@ async fn run_retry_delay(state: &'static Detached, deadline: Instant, spent: Arc
     {
         let mut timers = state.timers.lock().expect("detached timers poisoned");
         let now = Instant::now();
-        while let Some(&Reverse((at, _))) = timers.peek() {
+        while let Some(&Reverse((at, id))) = timers.heap.peek() {
             if at > now {
                 break;
             }
-            timers.pop();
+            timers.heap.pop();
+            timers.runtimes.remove(&id);
         }
     }
     wake_waiters(state);
@@ -537,10 +583,17 @@ async fn run_retry_delay(state: &'static Detached, deadline: Instant, spent: Arc
 /// fired — its wake round spent — or one owned by a different
 /// runtime, which suspends when that runtime stops being driven, is
 /// replaced on the next reconcile: the arm must stay usable by the
-/// waits that can still poll. An empty deadline queue — or `live` —
-/// retires the task outright. Outside a tokio runtime there is no
-/// task queue to arm: the `timers` delivery path stands alone there.
-fn reconcile_runtime_delay(state: &'static Detached) {
+/// waits that can still poll. Ownership follows the waits, not the
+/// reconciling context: a wait's own poll is driven by the runtime
+/// that ran it, so the arm belongs to that runtime — while a
+/// reconcile no pending wait is driving, a `Drop` on whatever thread
+/// drops the future, never claims the arm for its own context and
+/// instead hands it to the runtime the deadline's owner recorded, or
+/// leaves an arm whose runtime still drives a parked wait in place.
+/// An empty deadline queue — or `live` — retires the task outright.
+/// Outside a tokio runtime there is no task queue to arm: the
+/// `timers` delivery path stands alone there.
+fn reconcile_runtime_delay(state: &'static Detached, driving: Option<tokio::runtime::Handle>) {
     // The deadline check and the slot update hold one lock: a wait
     // dropping out withdraws its `timers` entry and reconciles, and
     // a peek taken ahead of this critical section could otherwise
@@ -551,49 +604,103 @@ fn reconcile_runtime_delay(state: &'static Detached) {
         .lock()
         .expect("detached runtime delay poisoned");
     let native_path = state.timer.load(Ordering::SeqCst) || state.live.load(Ordering::SeqCst);
+    let timers = state.timers.lock().expect("detached timers poisoned");
     let earliest = if native_path {
         None
     } else {
-        state
-            .timers
-            .lock()
-            .expect("detached timers poisoned")
-            .peek()
-            .map(|&Reverse((at, _))| at)
+        timers.heap.peek().map(|&Reverse((at, id))| (at, id))
     };
-    let Some(deadline) = earliest else {
+    let Some((deadline, owner)) = earliest else {
         if let Some(delay) = slot.take() {
             delay.task.abort();
         }
         return;
     };
-    let handle = tokio::runtime::Handle::try_current().ok();
-    if slot.as_ref().is_some_and(|delay| {
+    let usable = |delay: &RuntimeDelay| {
         !delay.task.is_finished()
             && !delay.spent.load(Ordering::SeqCst)
             && delay.deadline <= deadline
-            && handle
-                .as_ref()
-                .is_some_and(|current| current.id() == delay.runtime)
+    };
+    if let Some(handle) = driving {
+        // A poll is only ever run by an executor that is driving the
+        // wait, so this runtime is the ownership the parked waits
+        // can rely on: an arm owned elsewhere suspends the moment
+        // its own runtime stops being driven.
+        if slot
+            .as_ref()
+            .is_some_and(|delay| usable(delay) && delay.runtime == handle.id())
+        {
+            return;
+        }
+        arm_runtime_delay(state, &mut slot, handle, deadline);
+        return;
+    }
+    // No pending wait is driving this reconcile — a wait's `Drop`,
+    // on whatever thread drops the future — so its context must
+    // never claim the arm: a runtime that stops driving afterwards
+    // would leave every parked wait behind a task that can never
+    // fire. An arm whose runtime still drives a pending wait stays
+    // exactly where it is.
+    if slot.as_ref().is_some_and(|delay| {
+        usable(delay)
+            && timers
+                .runtimes
+                .values()
+                .any(|handle| handle.id() == delay.runtime)
     }) {
         return;
     }
-    let Some(handle) = handle else {
-        // No task queue to arm on: keep whatever is already armed and
-        // let the `timers` path deliver on its own.
-        return;
-    };
+    // The arm is spent, finished, misaligned, or owned by a runtime
+    // no pending wait uses: hand it to the runtime the earliest
+    // deadline's owner last polled on — any other parked wait's
+    // driver stands in when that owner recorded none.
+    match timers
+        .runtimes
+        .get(&owner)
+        .or_else(|| timers.runtimes.values().next())
+        .cloned()
+    {
+        Some(handle) => arm_runtime_delay(state, &mut slot, handle, deadline),
+        None => {
+            // No pending wait runs on a tokio runtime: a usable arm
+            // on any live runtime still fires the shared wake, so
+            // leave it — this context only stands in when nothing is
+            // armed, exactly like a reconcile with no task queue.
+            if slot.as_ref().is_none_or(|delay| !usable(delay))
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                arm_runtime_delay(state, &mut slot, handle, deadline);
+            }
+        }
+    }
+}
+
+/// Abort whatever is armed and spawn the shared fallback delay on
+/// `handle` — the runtime that must be able to drive it. A runtime
+/// record outlives the runtime itself when a leaked wait keeps its
+/// `Handle` parked after shutdown, and spawning on a shut-down
+/// runtime panics: that failure leaves the slot empty rather than
+/// propagating a panic out of a `Drop` or a poll.
+fn arm_runtime_delay(
+    state: &'static Detached,
+    slot: &mut Option<RuntimeDelay>,
+    handle: tokio::runtime::Handle,
+    deadline: Instant,
+) {
     if let Some(delay) = slot.take() {
         delay.task.abort();
     }
     #[cfg(test)]
     state.delay_attempts.fetch_add(1, Ordering::SeqCst);
     let spent = Arc::new(AtomicBool::new(false));
-    *slot = Some(RuntimeDelay {
+    let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.spawn(run_retry_delay(state, deadline, spent.clone()))
+    }));
+    *slot = task.ok().map(|task| RuntimeDelay {
         deadline,
-        spent: spent.clone(),
+        spent,
         runtime: handle.id(),
-        task: handle.spawn(run_retry_delay(state, deadline, spent)),
+        task,
     });
 }
 
@@ -810,12 +917,13 @@ fn timer(state: &'static Detached) {
     loop {
         let now = Instant::now();
         let mut due = Vec::new();
-        while let Some(&Reverse((at, id))) = timers.peek() {
+        while let Some(&Reverse((at, id))) = timers.heap.peek() {
             if at > now {
                 break;
             }
             due.push(id);
-            timers.pop();
+            timers.heap.pop();
+            timers.runtimes.remove(&id);
         }
         // A popped deadline whose wait already left — cancelled,
         // resolved, or superseded by a newer arm — finds no waker
@@ -870,7 +978,7 @@ fn timer(state: &'static Detached) {
             scheduler(state);
             return;
         }
-        timers = match timers.peek() {
+        timers = match timers.heap.peek() {
             Some(&Reverse((at, _))) => {
                 let (guard, _) = state
                     .timer_wake
@@ -1165,6 +1273,7 @@ pub(crate) mod tests {
                 .timers
                 .lock()
                 .expect("detached timers poisoned")
+                .heap
                 .len()
         }
 
@@ -2517,5 +2626,88 @@ pub(crate) mod tests {
         // The suspended wait drops after live: its reconcile sees the
         // native path and retires whatever arm remains.
         drop(wait);
+    }
+
+    #[test]
+    fn a_drop_on_a_stopped_runtime_keeps_the_fallback_with_the_driver() {
+        // The shared delay is armed on the runtime that drives a
+        // pending wait — never on the context a reconcile happens to
+        // run in. A wait dropped inside a runtime that already stopped
+        // being driven must leave the arm with the parked wait's
+        // driver: moving it would park that wait behind a task that
+        // can never fire, and no deadline wake would resume its
+        // retries when thread capacity returns.
+        let isolated = isolate();
+        let state = isolated.0;
+        isolated.refuse_scheduler_spawns(u32::MAX);
+        isolated.refuse_pacer_spawns(u32::MAX);
+        isolated.refuse_timer_spawns(u32::MAX);
+        let runtime_a = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        // Leak the token: the parked wait outlives A's driving.
+        let cancel = Box::leak(Box::new(tokio_util::sync::CancellationToken::new()));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // Park a wait inside A's context: the arm lands on A, which
+        // is never driven again — no `block_on` ever runs it.
+        let wait = {
+            let _guard = runtime_a.enter();
+            let mut wait = Box::pin(warm(cancel));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            wait
+        };
+        assert_eq!(isolated.delay_attempts(), 1);
+        assert!(isolated.delay_armed());
+        let runtime_b = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without time failed to build");
+        runtime_b.block_on(async {
+            let cancel_b = tokio_util::sync::CancellationToken::new();
+            let watchdog = cancel_b.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                watchdog.cancel();
+            });
+            let parked = tokio::spawn(async move { warm(&cancel_b).await });
+            // B's first poll hands the arm to the runtime actually
+            // driving a pending wait.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while isolated.delay_attempts() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the arm was never handed to the driving runtime"
+                );
+                tokio::task::yield_now().await;
+            }
+            // A's wait drops inside A's context — A still not driven
+            // — while B's wait stays parked behind the shared task.
+            {
+                let _guard = runtime_a.enter();
+                drop(wait);
+            }
+            assert!(
+                isolated.delay_armed(),
+                "a drop on a stopped runtime retired the fallback a parked wait needs"
+            );
+            assert_eq!(
+                isolated.delay_attempts(),
+                2,
+                "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
+            );
+            // Thread capacity returning mid-wait is the passage of
+            // the outage, not a second request: the fallback on B
+            // fires the deadline, the round it re-drives lands a
+            // pacer, and the pacer claims the scheduler slot in
+            // place.
+            tokio::spawn(async move {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                state.refuse_pacer_spawns.store(0, Ordering::SeqCst);
+            });
+            parked
+                .await
+                .expect("the parked wait's task never completed")
+                .expect("the wait stayed parked behind a stranded fallback");
+        });
     }
 }
