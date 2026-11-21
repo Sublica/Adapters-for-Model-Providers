@@ -336,6 +336,10 @@ fn openai_chat() -> CapabilityMatrix {
         // output stays unadvertised until both result paths carry it.
         &[Modality::Text],
     );
+    // `/embeddings` accepts text only — the encoder rejects
+    // `EmbedInput::Media`; the adapter-wide set is the chat shape.
+    m.operation_input_modalities
+        .insert(OperationKind::Embed, [Modality::Text].into());
     m.thinking = ThinkingCapability {
         streaming_deltas: true,
         opaque_state: true,
@@ -413,6 +417,10 @@ fn openai_responses() -> CapabilityMatrix {
         // unadvertised until the result paths carry it.
         &[Modality::Text],
     );
+    // `/embeddings` accepts text only — the encoder rejects
+    // `EmbedInput::Media`; the adapter-wide set is the chat shape.
+    m.operation_input_modalities
+        .insert(OperationKind::Embed, [Modality::Text].into());
     m.thinking = ThinkingCapability {
         streaming_deltas: true,
         opaque_state: true,
@@ -731,6 +739,10 @@ fn ollama() -> CapabilityMatrix {
         &[Modality::Text, Modality::Image],
         &[Modality::Text],
     );
+    // `/api/embed` accepts text only — the encoder rejects
+    // `EmbedInput::Media`; the adapter-wide set is the chat shape.
+    m.operation_input_modalities
+        .insert(OperationKind::Embed, [Modality::Text].into());
     m.thinking = ThinkingCapability {
         streaming_deltas: true,
         opaque_state: false,

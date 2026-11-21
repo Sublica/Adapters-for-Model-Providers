@@ -943,7 +943,14 @@ impl ExternalAdapter {
         let process = self.effects.spawn(&spec, ctrl).await?;
         let mut session = ProcessSession::new(process, self.protocol.clone(), ctrl.cancel.clone());
         for frame in frames {
-            if let Err(e) = session.process.send_input(frame) {
+            let written = session
+                .process
+                .as_ref()
+                .expect("a fresh session owns its process")
+                .lock()
+                .expect("process lock poisoned")
+                .send_input(frame);
+            if let Err(e) = written {
                 session.abort();
                 return Err(e);
             }
@@ -1062,8 +1069,22 @@ fn kind_code(kind: PartKind) -> u8 {
     }
 }
 
+/// The client process behind a shared lock. `Process::wait` is a
+/// blocking host call, so exit collection runs on a detached thread;
+/// sharing the process keeps the session able to terminate and reap
+/// the child while that wait is still in flight.
+type SharedProcess = Arc<std::sync::Mutex<Box<dyn Process>>>;
+
+/// A `Process::wait` running on a detached thread: the channel
+/// resolves the child's exit status and the shared waker re-arms the
+/// session's poller, so a blocking host call never stalls `poll_next`.
+struct ExitWait {
+    status: std::sync::mpsc::Receiver<Result<i32, Error>>,
+    waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+}
+
 struct ProcessSession {
-    process: Box<dyn Process>,
+    process: Option<SharedProcess>,
     protocol: Arc<dyn ClientProtocol>,
     framing: ClientFraming,
     cancel: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -1084,10 +1105,22 @@ struct ProcessSession {
     /// The protocol emitted its own terminal event (`Finished` or
     /// `Interrupted`): open parts close out normally at EOF.
     terminated: bool,
+    /// Terminal event queued by the trailing EOF frame, held until the
+    /// exit status is collected. A `Finished` emitted before `wait`
+    /// would report a failed child as successful if `finish` rejects
+    /// its nonzero exit, so the event is released only after the hook
+    /// accepts the code.
+    deferred_terminal: Option<StreamEvent>,
     next_index: u32,
     /// Bounded tail of raw output for error diagnostics.
     tail: Vec<u8>,
     eof: bool,
+    /// Detached exit wait started at output EOF: resolves to the
+    /// child's natural exit status without blocking the poll path.
+    exit: Option<ExitWait>,
+    /// The exit status was collected: the child already exited and
+    /// `wait` reaped it — forced shutdown must not run again.
+    exited: bool,
     waited: bool,
     done: bool,
     /// Terminal error to yield once pending events drain.
@@ -1102,7 +1135,7 @@ impl ProcessSession {
     ) -> Self {
         Self {
             framing: protocol.framing(),
-            process,
+            process: Some(Arc::new(std::sync::Mutex::new(process))),
             protocol,
             cancel: Box::pin(cancel.cancelled_owned()),
             framer: LineFramer::new(),
@@ -1113,9 +1146,12 @@ impl ProcessSession {
             open: BTreeMap::new(),
             tool_args: BTreeMap::new(),
             terminated: false,
+            deferred_terminal: None,
             next_index: 0,
             tail: Vec::new(),
             eof: false,
+            exit: None,
+            exited: false,
             waited: false,
             done: false,
             terminal: None,
@@ -1123,11 +1159,52 @@ impl ProcessSession {
     }
 
     /// Terminate and reap the process, tolerating repeated calls.
+    /// `terminate` runs here — the prompt part of forced shutdown —
+    /// while the potentially-blocking `wait` collects on a detached
+    /// thread so a slow child cannot stall the caller.
     fn abort(&mut self) {
-        let _ = self.process.terminate();
-        if !self.waited {
+        let Some(process) = self.process.take() else {
             self.waited = true;
-            let _ = self.process.wait();
+            return;
+        };
+        self.waited = true;
+        if self.exited {
+            // The detached wait already reaped the child; dropping the
+            // handle finishes any leftover cleanup.
+            return;
+        }
+        if self.exit.take().is_some() {
+            // An exit wait in flight holds the child's lock: locking
+            // it here could stall behind a `wait` that has not
+            // returned, so forced shutdown joins it detached.
+            Self::spawn_reaper(process, true);
+            return;
+        }
+        {
+            let mut process = process.lock().expect("process lock poisoned");
+            let _ = process.terminate();
+        }
+        Self::spawn_reaper(process, false);
+    }
+
+    /// `lock` → `terminate` (when forced) → `wait`.
+    fn reap(process: &SharedProcess, terminate: bool) {
+        let mut process = process.lock().expect("process lock poisoned");
+        if terminate {
+            let _ = process.terminate();
+        }
+        let _ = process.wait();
+    }
+
+    /// Reap on a detached thread; if the thread cannot be spawned the
+    /// reap still runs rather than leaving the child unchecked.
+    fn spawn_reaper(process: SharedProcess, terminate: bool) {
+        let detached = process.clone();
+        if std::thread::Builder::new()
+            .spawn(move || Self::reap(&detached, terminate))
+            .is_err()
+        {
+            Self::reap(&process, terminate);
         }
     }
 
@@ -1419,8 +1496,11 @@ impl ProcessSession {
         canon
     }
 
-    /// Output ended: flush the trailing frame, reap the process, run the
-    /// protocol's `finish`, then close any still-open parts.
+    /// Output ended: flush the trailing frame, hold its terminal event,
+    /// then start the detached exit wait. `wait` is a blocking host
+    /// call and a child that closed its pipes may still be shutting
+    /// down, so the status resolves through [`Self::complete_exit`]
+    /// on a later poll rather than inside `poll_next`.
     #[allow(unreachable_patterns)] // reachable only to downstream crates (non_exhaustive enums)
     fn on_eof(&mut self) {
         self.eof = true;
@@ -1438,40 +1518,88 @@ impl ProcessSession {
             }
             _ => {}
         }
-        if !self.waited {
-            self.waited = true;
-            // Collect the natural exit status: terminating first
-            // would overwrite it with a signal code, and the
-            // protocol's finish hook needs the real code. Forced
-            // shutdown is reserved for cancellation and abandonment.
-            match self.process.wait() {
-                Ok(code) => {
-                    let mut raw = Vec::new();
-                    match self.protocol.finish(code, &mut raw) {
-                        Ok(()) => {
-                            for ev in raw {
-                                // A terminal emitted by the trailing
-                                // frame — or mid-batch here — ends
-                                // delivery; later events are dropped.
-                                if self.terminated {
-                                    break;
-                                }
-                                self.track(ev);
+        if self.terminated {
+            // Hold the terminal the trailing frame queued: `finish`
+            // may still reject the exit status, and a refused exit
+            // must not be preceded by a successful `Finished`. The
+            // terminal is always the last queued event — `track`
+            // pushes it after the part closes it emits.
+            self.deferred_terminal = self.pending.pop_back();
+        }
+        if self.waited || self.exit.is_some() {
+            return;
+        }
+        self.waited = true;
+        let Some(process) = self.process.as_ref().cloned() else {
+            return;
+        };
+        // Collect the natural exit status on a detached thread:
+        // terminating first would overwrite it with a signal code,
+        // and the protocol's finish hook needs the real code. Forced
+        // shutdown is reserved for cancellation and abandonment.
+        let (tx, status) = std::sync::mpsc::channel();
+        let waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let wake_on_exit = waker.clone();
+        if std::thread::Builder::new()
+            .name("a4mp-process-exit".into())
+            .spawn(move || {
+                let code = process.lock().expect("process lock poisoned").wait();
+                let _ = tx.send(code);
+                if let Some(waker) = wake_on_exit.lock().expect("exit waker poisoned").take() {
+                    waker.wake();
+                }
+            })
+            .is_ok()
+        {
+            self.exit = Some(ExitWait { status, waker });
+        }
+        // If the thread could not be spawned the sender was dropped
+        // without a status; leaving `exit` unset ends the stream
+        // below as if the child had vanished.
+    }
+
+    /// The detached exit wait resolved: run the finish hook, close
+    /// open parts, then release the held terminal — unless the hook
+    /// refused the status, in which case the held `Finished` is
+    /// suppressed and the error ends the stream instead.
+    fn complete_exit(&mut self, status: Result<i32, Error>) {
+        self.exited = status.is_ok();
+        match status {
+            Ok(code) => {
+                let mut raw = Vec::new();
+                match self.protocol.finish(code, &mut raw) {
+                    Ok(()) => {
+                        for ev in raw {
+                            // A terminal emitted mid-batch ends
+                            // delivery; later events are dropped.
+                            if self.terminated {
+                                break;
                             }
-                        }
-                        Err(e) => {
-                            if self.terminal.is_none() {
-                                self.terminal = Some(self.with_tail(e));
-                            }
+                            self.track(ev);
                         }
                     }
-                }
-                Err(e) => {
-                    if self.terminal.is_none() {
-                        self.terminal = Some(e);
+                    Err(e) => {
+                        if self.terminal.is_none() {
+                            self.terminal = Some(self.with_tail(e));
+                        }
                     }
                 }
             }
+            Err(e) => {
+                if self.terminal.is_none() {
+                    self.terminal = Some(e);
+                }
+            }
+        }
+        if self.terminal.is_some() {
+            // The exit was refused: the held terminal — a `Finished`
+            // that would misreport the failed child as successful —
+            // is dropped and the error ends the stream instead.
+            self.deferred_terminal = None;
+            self.terminated = false;
+        } else if let Some(terminal) = self.deferred_terminal.take() {
+            self.pending.push_back(terminal);
         }
         // A process that exited without a protocol terminator leaves
         // tool calls unfinished: keep them open so the interruption can
@@ -1499,7 +1627,17 @@ impl Stream for ProcessSession {
             if let Some(ev) = self.pending.pop_front() {
                 return Poll::Ready(Some(Ok(ev)));
             }
-            if self.terminated {
+            if let Some(e) = self.terminal.take() {
+                self.done = true;
+                return Poll::Ready(Some(Err(e)));
+            }
+            if self.terminated && self.exit.is_none() {
+                if let Some(terminal) = self.deferred_terminal.take() {
+                    // No exit status is coming — the process is already
+                    // gone — so the held terminal is released now.
+                    self.pending.push_back(terminal);
+                    continue;
+                }
                 // The protocol terminal already ended the turn: no
                 // later frame is delivered. Reap the client rather
                 // than poll for output that can no longer change the
@@ -1508,24 +1646,56 @@ impl Stream for ProcessSession {
                 self.abort();
                 return Poll::Ready(None);
             }
-            if let Some(e) = self.terminal.take() {
-                self.done = true;
-                return Poll::Ready(Some(Err(e)));
-            }
-            if self.done || self.eof {
-                self.done = true;
+            if self.done {
                 return Poll::Ready(None);
             }
+            // A detached exit wait resolves the child's status without
+            // blocking the poll path; the child can still be
+            // terminated if cancellation lands first.
+            if let Some(wait) = self.exit.as_ref() {
+                // Register the waker before checking the channel: a
+                // status sent between the check and the registration
+                // would otherwise go unnoticed until another wake.
+                *wait.waker.lock().expect("exit waker poisoned") = Some(cx.waker().clone());
+                match wait.status.try_recv() {
+                    Ok(status) => {
+                        self.exit = None;
+                        self.complete_exit(status);
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.exit = None;
+                        self.complete_exit(Err(Error::UpstreamProtocol(
+                            "process exit status was not collected".into(),
+                        )));
+                        continue;
+                    }
+                }
+            }
             // Register the cancel token's waker so cancellation
-            // wakes the drain while the process output pends.
+            // wakes the drain while process output — or the detached
+            // exit wait — pends.
             if self.cancel.as_mut().poll(cx).is_ready() {
                 self.cancelled();
                 continue;
             }
+            if self.eof {
+                if self.exit.is_some() {
+                    return Poll::Pending;
+                }
+                self.done = true;
+                return Poll::Ready(None);
+            }
             let polled = {
                 // The borrow ends before `wait`/`terminate` need the
                 // process; `output()` must resume the merged stream.
-                let mut out = self.process.output();
+                let Some(process) = self.process.as_mut() else {
+                    self.done = true;
+                    return Poll::Ready(None);
+                };
+                let mut guard = process.lock().expect("process lock poisoned");
+                let mut out = guard.output();
                 out.as_mut().poll_next(cx)
             };
             match polled {
@@ -1549,13 +1719,28 @@ impl Stream for ProcessSession {
 }
 
 impl Drop for ProcessSession {
-    /// Dropping a live stream always terminates the client process; a
-    /// process already reaped (`waited`) needs no second termination.
+    /// Dropping a live stream always terminates the client process. A
+    /// child whose exit status already resolved (`exited`) was reaped
+    /// by the detached wait. Otherwise `terminate` runs here — the
+    /// prompt part — and the blocking `wait` collects on a detached
+    /// thread so teardown cannot stall behind a still-running child.
     fn drop(&mut self) {
-        if !self.waited {
-            let _ = self.process.terminate();
-            self.waited = true;
-            let _ = self.process.wait();
+        if self.exited {
+            return;
+        }
+        let Some(process) = self.process.take() else {
+            return;
+        };
+        self.waited = true;
+        if self.exit.take().is_some() {
+            // An exit wait holds the child's lock; join it detached.
+            Self::spawn_reaper(process, true);
+        } else {
+            {
+                let mut process = process.lock().expect("process lock poisoned");
+                let _ = process.terminate();
+            }
+            Self::spawn_reaper(process, false);
         }
     }
 }

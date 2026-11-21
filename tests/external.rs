@@ -46,6 +46,9 @@ struct ScriptProcess {
     /// When drained, yield `Pending` forever instead of `None`.
     stall: bool,
     exit: i32,
+    /// When set, `wait` blocks until a release token arrives — the
+    /// "pipes closed, child still running" shape.
+    wait_gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl ScriptProcess {
@@ -60,6 +63,7 @@ impl ScriptProcess {
                     .collect(),
                 stall: false,
                 exit,
+                wait_gate: None,
             },
             h,
         )
@@ -67,6 +71,13 @@ impl ScriptProcess {
 
     fn stalling(mut self) -> Self {
         self.stall = true;
+        self
+    }
+
+    /// `wait` blocks until the test releases the gate — a child whose
+    /// pipes closed while it keeps running.
+    fn gated_wait(mut self, gate: std::sync::mpsc::Receiver<()>) -> Self {
+        self.wait_gate = Some(gate);
         self
     }
 }
@@ -107,6 +118,9 @@ impl Process for ScriptProcess {
 
     fn wait(&mut self) -> Result<i32, Error> {
         *self.handle.waits.lock().unwrap() += 1;
+        if let Some(gate) = self.wait_gate.take() {
+            let _ = gate.recv();
+        }
         Ok(self.exit)
     }
 }
@@ -259,7 +273,10 @@ async fn chat_writes_one_jsonrpc_request_line() {
     assert_eq!(usage.input_tokens, Some(5));
     assert_eq!(usage.output_tokens, Some(2));
     // Exit 0 ran finish → wait observed; drop terminated the process.
-    assert!(*h.waits.lock().unwrap() >= 1);
+    await_reaped(
+        || *h.waits.lock().unwrap() >= 1,
+        "the detached reaper never collected the process",
+    );
     assert!(*h.terminates.lock().unwrap() >= 1);
 }
 
@@ -895,6 +912,16 @@ async fn non_none_credential_is_rejected_before_spawn() {
 // Lifecycle: cancellation, end-of-stream, drop
 // ---------------------------------------------------------------------------
 
+/// Bounded wait for a detached reaper to land on the handle: process
+/// `wait` collects off the poll path now, so its counts are async.
+fn await_reaped(pred: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pred() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
 #[tokio::test]
 async fn cancel_during_stall_terminates_the_process() {
     let (proc, h) = ScriptProcess::new(vec!["{\"type\":\"delta\",\"text\":\"a\"}\n"], 0);
@@ -908,7 +935,10 @@ async fn cancel_during_stall_terminates_the_process() {
         other => panic!("expected cancellation, got {other:?}"),
     }
     assert!(*h.terminates.lock().unwrap() >= 1);
-    assert!(*h.waits.lock().unwrap() >= 1);
+    await_reaped(
+        || *h.waits.lock().unwrap() >= 1,
+        "the detached reaper never collected the process",
+    );
 }
 
 #[tokio::test]
@@ -942,9 +972,126 @@ async fn cancellation_wakes_an_already_pending_process_stream() {
     ));
     assert_eq!(effects.specs.lock().unwrap().len(), 1);
     assert_eq!(*handle.terminates.lock().unwrap(), 1);
-    assert_eq!(*handle.waits.lock().unwrap(), 1);
+    await_reaped(
+        || *handle.waits.lock().unwrap() == 1,
+        "the detached reaper never collected the process",
+    );
     drop(stream);
     assert_eq!(*handle.waits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn eof_exit_wait_is_detached_and_releases_the_held_terminal() {
+    // The child closed its pipes while still running: `wait` blocks
+    // until the test releases the gate. The trailing `done` decodes at
+    // EOF and queues `Finished`, but that event is held for the exit
+    // status — and the poll path must not stall inside `wait`.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (proc, h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"delta\",\"text\":\"hi\"}\n",
+            "{\"type\":\"done\"}",
+        ],
+        0,
+    );
+    let proc = proc.gated_wait(release_rx);
+    let (a, _fx) = jsonl_adapter(proc);
+    let mut stream = a
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Ok(StreamEvent::PartStarted {
+            kind: PartKind::Text,
+            ..
+        })))
+    ));
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Ok(StreamEvent::TextDelta { .. })))
+    ));
+    // The `done` frame's native payload and the decoded part close
+    // still deliver — partial output is not held, only the terminal.
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Ok(StreamEvent::Native { .. })))
+    ));
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Ok(StreamEvent::PartFinished { .. })))
+    ));
+    assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+
+    // Releasing the child's `wait` resolves the exit status; the held
+    // `Finished` is then released because `finish` accepts code 0.
+    release_tx.send(()).unwrap();
+    let rest = collect(stream).await.unwrap();
+    assert!(
+        matches!(rest.last(), Some(StreamEvent::Finished { .. })),
+        "expected the held Finished once the exit status was accepted: {rest:?}"
+    );
+    // Natural exit: no `terminate`, exactly one `wait`.
+    assert_eq!(*h.terminates.lock().unwrap(), 0);
+    assert_eq!(*h.waits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_exit_status_suppresses_the_queued_finished() {
+    // `done` decodes at EOF and queues `Finished`, but the child exits
+    // nonzero: `finish` rejects the status, so the error — not a
+    // successful terminal — ends the stream.
+    let (proc, _h) = ScriptProcess::new(vec!["{\"type\":\"done\"}"], 7);
+    let (a, _fx) = jsonl_adapter(proc);
+    let stream = a
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+    match collect(stream).await {
+        Err(Error::Provider {
+            code: Some(code), ..
+        }) => assert_eq!(code, "exit:7"),
+        other => panic!("expected the refused exit status, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_exit_wait_still_terminates_the_child() {
+    // Cancellation must not sit behind a still-running child's `wait`:
+    // the session reports `Cancelled` while reaping runs detached.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (proc, h) = ScriptProcess::new(vec!["{\"type\":\"done\"}"], 0);
+    let proc = proc.gated_wait(release_rx);
+    let (a, _fx) = jsonl_adapter(proc);
+    let ctrl = RequestControl::default();
+    let cancel = ctrl.cancel.clone();
+    let mut stream = a.chat_stream(ChatRequest::default(), &ctrl).await.unwrap();
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Output EOF: the trailing `done` decodes — its `Native` payload
+    // still delivers while `Finished` is held — and the detached
+    // `wait` pends on the gate, keeping the stream cancellable.
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Ok(StreamEvent::Native { .. })))
+    ));
+    assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+    cancel.cancel();
+    assert!(matches!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Err(Error::Cancelled)))
+    ));
+    // Free the blocked `wait`; the detached reaper then terminates
+    // and collects the child.
+    release_tx.send(()).unwrap();
+    await_reaped(
+        || *h.terminates.lock().unwrap() == 1 && *h.waits.lock().unwrap() == 2,
+        "the detached reaper never terminated and collected the child",
+    );
 }
 
 #[tokio::test]
@@ -980,7 +1127,10 @@ async fn dropping_the_stream_terminates_the_process() {
     assert!(matches!(first, Some(Ok(StreamEvent::PartStarted { .. }))));
     drop(stream);
     assert!(*h.terminates.lock().unwrap() >= 1);
-    assert!(*h.waits.lock().unwrap() >= 1);
+    await_reaped(
+        || *h.waits.lock().unwrap() >= 1,
+        "the detached reaper never collected the process",
+    );
 }
 
 #[tokio::test]

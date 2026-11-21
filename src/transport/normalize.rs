@@ -34,11 +34,12 @@ pub fn normalize_stream(inner: DynStream<'static, StreamEvent>) -> DynStream<'st
 
 /// The stream behind [`normalize_stream`].
 pub struct NormalizedStream {
-    /// Held, not dropped, after `done`: releasing the upstream inside
-    /// `poll_next` would run its `Drop` — and any reaping it performs —
-    /// on the executor before the terminal event is delivered. The
-    /// inner stream ends when the wrapper is dropped.
-    inner: DynStream<'static, StreamEvent>,
+    /// `None` once the stream ends: the upstream is released after the
+    /// first terminal event, an error, or EOF, so a completed wrapper
+    /// cannot retain an external process or an HTTP body. Releasing
+    /// runs off the poll path — upstream `Drop` may synchronously reap
+    /// a child or close a connection.
+    inner: Option<DynStream<'static, StreamEvent>>,
     /// Tool-call parts opened but not yet `PartFinished`.
     open_tool_calls: BTreeSet<u32>,
     terminal_seen: bool,
@@ -48,10 +49,23 @@ pub struct NormalizedStream {
 impl NormalizedStream {
     pub fn new(inner: DynStream<'static, StreamEvent>) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             open_tool_calls: BTreeSet::new(),
             terminal_seen: false,
             done: false,
+        }
+    }
+
+    /// Drop the upstream off the poll path. `Drop` of a provider
+    /// stream can synchronously terminate and reap a child process;
+    /// running it inside `poll_next` would block the executor thread
+    /// that still owes the caller the terminal event. If the thread
+    /// cannot be spawned the closure — and the stream — drops here.
+    fn release(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = std::thread::Builder::new()
+                .name("a4mp-stream-release".into())
+                .spawn(move || drop(inner));
         }
     }
 }
@@ -63,10 +77,15 @@ impl Stream for NormalizedStream {
         if self.done {
             return Poll::Ready(None);
         }
-        match self.inner.as_mut().poll_next(cx) {
+        let Some(inner) = self.inner.as_mut() else {
+            self.done = true;
+            return Poll::Ready(None);
+        };
+        match inner.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Err(e))) => {
                 self.done = true;
+                self.release();
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(Some(Ok(event))) => {
@@ -90,10 +109,14 @@ impl Stream for NormalizedStream {
                     }
                     _ => {}
                 }
+                if self.done {
+                    self.release();
+                }
                 Poll::Ready(Some(Ok(event)))
             }
             Poll::Ready(None) => {
                 self.done = true;
+                self.release();
                 if self.terminal_seen {
                     return Poll::Ready(None);
                 }
@@ -112,10 +135,10 @@ impl Stream for NormalizedStream {
 mod tests {
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
 
     use super::*;
 
@@ -178,6 +201,43 @@ mod tests {
                 incomplete_tool_calls: true,
             }))) => {}
             other => panic!("expected Interrupted with incomplete calls: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_upstream_is_released_after_the_terminal_event() {
+        // A completed wrapper must not retain its upstream: a kept
+        // inner stream can hold an external process or an HTTP body
+        // alive. Releasing runs off the poll path — wait for the flag.
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let flag = Flag(dropped.clone());
+        let inner = stream::iter(vec![Ok(StreamEvent::Finished { stop: None })]).chain(
+            stream::poll_fn(move |_| {
+                let _ = &flag;
+                Poll::<Option<Result<StreamEvent, crate::api::Error>>>::Pending
+            }),
+        );
+        let mut normalized = NormalizedStream::new(Box::pin(inner));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut normalized).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(StreamEvent::Finished { .. })))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the upstream was not released after the terminal event"
+            );
+            std::thread::yield_now();
         }
     }
 

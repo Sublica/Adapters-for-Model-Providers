@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use a4mp::*;
@@ -282,6 +282,45 @@ fn capability_matrix_exposes_each_protocols_native_surface() {
     let m = cohere.capabilities();
     assert!(!m.input_modalities.contains(&Modality::Image));
     assert_eq!(m.parameter("k"), Some(ParameterSurface::Extension));
+}
+
+#[test]
+fn embedding_input_modalities_are_operation_specific() {
+    // The embeddings encoders reject media inputs: an adapter-wide
+    // modality set that includes them is the chat shape, not the
+    // encoder's. The per-operation lookup must report text only.
+    for (provider, protocol, vars) in [
+        ("openai", Protocol::OpenAiChatCompletions, no_vars()),
+        ("openai", Protocol::OpenAiResponses, no_vars()),
+        (
+            "ollama",
+            Protocol::Other("ollama".into()),
+            local_vars("http://127.0.0.1:11434"),
+        ),
+    ] {
+        let (adapter, _) = bind(provider, protocol.clone(), &vars);
+        let m = adapter.capabilities();
+        assert_eq!(
+            m.input_modalities_for(OperationKind::Embed),
+            &BTreeSet::from([Modality::Text]),
+            "{provider} embed accepts text only"
+        );
+        assert!(
+            m.input_modalities_for(OperationKind::Chat)
+                .contains(&Modality::Image),
+            "{provider} chat still accepts images"
+        );
+    }
+
+    // Cohere's embedding surface does accept images — the positive
+    // control that the lookup is really per-operation.
+    let (cohere, _) = bind("cohere", Protocol::Other("cohere".into()), &no_vars());
+    assert_eq!(
+        cohere
+            .capabilities()
+            .input_modalities_for(OperationKind::Embed),
+        &BTreeSet::from([Modality::Text, Modality::Image])
+    );
 }
 
 #[tokio::test]
