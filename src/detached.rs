@@ -8,25 +8,38 @@
 //! the job — or the blocking destructor it captured — in place.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// A unit of cleanup work: run once, on a worker thread.
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// The process-wide backlog and its worker bookkeeping.
+/// One detached backlog and its worker bookkeeping. Tests can run an
+/// isolated instance so a spawn-refusal seam never starves jobs from
+/// tests running in parallel on the process-wide queue.
 struct Detached {
     jobs: Mutex<VecDeque<Job>>,
     /// Whether a worker thread is believed to be draining `jobs`.
     worker: AtomicBool,
+    /// Test seam: refuse the next worker spawn for this backlog only.
+    #[cfg(test)]
+    refuse_spawn: AtomicBool,
+}
+
+impl Detached {
+    const fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::new()),
+            worker: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_spawn: AtomicBool::new(false),
+        }
+    }
 }
 
 fn state() -> &'static Detached {
-    static STATE: OnceLock<Detached> = OnceLock::new();
-    STATE.get_or_init(|| Detached {
-        jobs: Mutex::new(VecDeque::new()),
-        worker: AtomicBool::new(false),
-    })
+    static STATE: Detached = Detached::new();
+    &STATE
 }
 
 /// Run `job` on a detached worker thread.
@@ -36,7 +49,10 @@ fn state() -> &'static Detached {
 /// rather than dropping its captures in place — a blocking destructor
 /// must never run inside `poll_next`.
 pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
-    let state = state();
+    run_detached_in(selected_state(), job);
+}
+
+fn run_detached_in(state: &'static Detached, job: impl FnOnce() + Send + 'static) {
     state
         .jobs
         .lock()
@@ -48,12 +64,25 @@ pub(crate) fn run_detached(job: impl FnOnce() + Send + 'static) {
     spawn_worker(state);
 }
 
+/// The backlog this thread's jobs drain through: a test's isolated
+/// queue while `tests::isolate` is held, the process-wide queue
+/// otherwise.
+#[cfg(test)]
+fn selected_state() -> &'static Detached {
+    tests::isolated_state().unwrap_or_else(state)
+}
+
+#[cfg(not(test))]
+fn selected_state() -> &'static Detached {
+    state()
+}
+
 /// Spawn the drainer; on failure mark it absent so the next job
 /// retries. Parked jobs are picked up by whichever worker starts
 /// first.
 fn spawn_worker(state: &'static Detached) {
     #[cfg(test)]
-    if tests::WORKER_SPAWN_DISABLED.swap(false, Ordering::SeqCst) {
+    if state.refuse_spawn.swap(false, Ordering::SeqCst) {
         state.worker.store(false, Ordering::SeqCst);
         return;
     }
@@ -105,10 +134,48 @@ fn drain(state: &'static Detached) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
 
-    /// One-shot refusal of the next worker spawn: the first attempt
-    /// reports failure, then the flag clears so the suite is
-    /// undisturbed.
-    pub(crate) static WORKER_SPAWN_DISABLED: AtomicBool = AtomicBool::new(false);
+    use super::Detached;
+
+    thread_local! {
+        /// While set, this thread's `run_detached` jobs enqueue on an
+        /// isolated backlog: a spawn refusal exercised by one test
+        /// cannot park jobs from tests running in parallel on the
+        /// process-wide queue, and foreign workers cannot drain this
+        /// backlog's parked jobs early.
+        static ISOLATED: Cell<Option<&'static Detached>> = const { Cell::new(None) };
+    }
+
+    /// Routes `run_detached` on the current thread to a fresh backlog
+    /// until the guard is dropped.
+    pub(crate) struct Isolated(&'static Detached);
+
+    impl Isolated {
+        /// Refuse the next worker spawn on this backlog only; the
+        /// following spawn proceeds, so parked jobs drain once a
+        /// worker is allowed again.
+        pub(crate) fn refuse_next_spawn(&self) {
+            self.0.refuse_spawn.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            ISOLATED.with(|slot| slot.set(None));
+        }
+    }
+
+    /// Install a fresh backlog for this thread's `run_detached` calls.
+    pub(crate) fn isolate() -> Isolated {
+        let state = Box::leak(Box::new(Detached::new()));
+        ISOLATED.with(|slot| slot.set(Some(state)));
+        Isolated(state)
+    }
+
+    /// The backlog `isolate` installed on this thread, if any.
+    pub(super) fn isolated_state() -> Option<&'static Detached> {
+        ISOLATED.with(|slot| slot.get())
+    }
 }

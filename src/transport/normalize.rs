@@ -245,8 +245,12 @@ mod tests {
         // A refused worker spawn must not run the upstream destructor
         // inside `poll_next`: the job waits parked for the worker
         // that can start, so a blocking `Drop` never stalls the
-        // poller.
-        crate::detached::tests::WORKER_SPAWN_DISABLED.store(true, Ordering::SeqCst);
+        // poller. The backlog is isolated to this thread — on the
+        // shared queue the refusal could be consumed by a spawn from
+        // a test running in parallel (parking its release forever),
+        // and a foreign worker could drain this parked job early.
+        let isolated = crate::detached::tests::isolate();
+        isolated.refuse_next_spawn();
         let dropped = Arc::new(AtomicBool::new(false));
         struct Flag(Arc<AtomicBool>);
         impl Drop for Flag {
