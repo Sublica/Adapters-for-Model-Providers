@@ -2740,10 +2740,12 @@ pub(crate) mod tests {
                 watchdog.cancel();
             });
             let parked = tokio::spawn(async move { warm(&cancel_b).await });
-            // B's first poll hands the arm to the runtime actually
-            // driving a pending wait.
+            // B's wait must already own an active fallback before the
+            // drop: the drop wakes it, so observing the owner only
+            // after yielding could mistake B's re-poll reclaiming the
+            // arm for the drop never having moved it.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while isolated.delay_attempts() < 2 {
+            while isolated.armed_driver() != Some(runtime_b.handle().id()) {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the arm was never handed to the driving runtime"
@@ -2756,13 +2758,14 @@ pub(crate) mod tests {
                 let _guard = runtime_a.enter();
                 drop(wait);
             }
-            while isolated.armed_driver() != Some(runtime_b.handle().id()) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
-                );
-                tokio::task::yield_now().await;
-            }
+            // Check before yielding: B's woken task cannot re-poll
+            // until this drive suspends, so the observed owner is the
+            // one the drop left, not one a reclaim restored.
+            assert_eq!(
+                isolated.armed_driver(),
+                Some(runtime_b.handle().id()),
+                "a drop on a stopped runtime moved the fallback to a runtime that can never fire it"
+            );
             assert!(
                 isolated.delay_armed(),
                 "a drop on a stopped runtime retired the fallback a parked wait needs"
