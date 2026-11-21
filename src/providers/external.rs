@@ -20,7 +20,7 @@
 //! newline-delimited JSON requests in, newline-delimited JSON events out
 //! (the ACP/Copilot-CLI family). One process serves one operation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -959,15 +959,18 @@ impl Adapter for ExternalAdapter {
     }
 
     /// Spawn → write frames → drain → assemble the canonical `Output`.
+    /// The drain goes through the same normalization as `chat_stream`,
+    /// so a client that exits without a terminal event ends the call
+    /// as an interruption rather than a successful `Output`.
     async fn chat(&self, mut req: ChatRequest, ctrl: &RequestControl) -> Result<Output, Error> {
         self.resolve_media(&mut req, ctrl).await?;
-        let mut session = self.open_session(&req, ctrl).await?;
+        let session = self.open_session(&req, ctrl).await?;
+        let mut stream = crate::transport::normalize_stream(Box::pin(session));
         let mut events = Vec::new();
-        while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut session).poll_next(cx)).await
-        {
+        while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             events.push(item?);
         }
-        Ok(assemble_output(&events, self.protocol.name()))
+        assemble_output(&events, self.protocol.name())
     }
 
     /// The returned stream owns the process: drop or termination always
@@ -1299,6 +1302,10 @@ impl ProcessSession {
             }
             other => {
                 if other.is_terminal() {
+                    // A protocol terminal ends the turn: close any
+                    // still-open parts first so a `PartFinished` never
+                    // lands after the terminal event.
+                    self.close_parts();
                     self.terminated = true;
                 }
                 self.pending.push_back(other);
@@ -1322,6 +1329,15 @@ impl ProcessSession {
 
     fn delta_index(&mut self, wire: u32, kind: PartKind) -> u32 {
         self.open_part(PartKey::Delta(kind_code(kind), wire), wire, kind)
+    }
+
+    /// Emit `PartFinished` for every still-open part, in index order.
+    fn close_parts(&mut self) {
+        for (index, _) in std::mem::take(&mut self.open) {
+            self.pending.push_back(StreamEvent::PartFinished { index });
+        }
+        self.by_wire.clear();
+        self.slots.clear();
     }
 
     /// Allocate a fresh canonical index for a new part.
@@ -1463,9 +1479,12 @@ impl Drop for ProcessSession {
 
 /// Assemble a canonical `Output` from a completed event sequence.
 /// Parts emit in index order; usage and stop take the last reported
-/// values; `Native` payloads collect under `native_events`.
+/// values; `Native` payloads collect under `native_events`. An
+/// `Interrupted` stream is not a successful `Output`: the call fails
+/// with the interruption as the error, and a tool call whose part never
+/// finished is never assembled into an executable `ToolCall`.
 #[allow(unreachable_patterns)] // reachable only to downstream crates (non_exhaustive enums)
-fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Output {
+fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Result<Output, Error> {
     #[derive(Default)]
     struct Slot {
         tool: Option<(String, String, String)>, // id, name, arguments
@@ -1475,6 +1494,7 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Output {
         media_type: Option<String>,
     }
     let mut slots: BTreeMap<u32, Slot> = BTreeMap::new();
+    let mut closed: BTreeSet<u32> = BTreeSet::new();
     let mut usage = None;
     let mut stop = None;
     let mut native = Vec::new();
@@ -1508,15 +1528,34 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Output {
                     slot.media_type = media_type.clone();
                 }
             }
+            StreamEvent::PartFinished { index } => {
+                closed.insert(*index);
+            }
             StreamEvent::Usage(u) => usage = Some(u.clone()),
             StreamEvent::Finished { stop: s } => stop = s.clone(),
+            StreamEvent::Interrupted {
+                cause,
+                incomplete_tool_calls,
+            } => {
+                let mut message = format!("external client stream interrupted: {cause:?}");
+                if *incomplete_tool_calls {
+                    message.push_str("; tool-call arguments are incomplete");
+                }
+                return Err(Error::UpstreamProtocol(message));
+            }
             StreamEvent::Native { value, .. } => native.push(value.clone()),
             _ => {}
         }
     }
     let mut parts = Vec::new();
-    for (_, slot) in slots {
+    for (index, slot) in slots {
         if let Some((id, name, args)) = slot.tool {
+            // An unfinished call's arguments are truncated: emitting a
+            // `ToolCall` would let a caller replay partial JSON as a
+            // complete invocation.
+            if !closed.contains(&index) {
+                continue;
+            }
             let arguments = serde_json::from_str(&args).unwrap_or(Value::String(args));
             parts.push(ContentPart::ToolCall(ToolCall {
                 id,
@@ -1548,10 +1587,10 @@ fn assemble_output(events: &[StreamEvent], protocol_name: &str) -> Output {
     if !native.is_empty() {
         extensions.insert("native_events".into(), native.into());
     }
-    Output {
+    Ok(Output {
         parts,
         stop,
         usage,
         extensions,
-    }
+    })
 }

@@ -50,6 +50,61 @@ async fn cancellation_after_dispatch_is_unsafe_to_retry() {
 }
 
 #[tokio::test]
+async fn cancellation_wakes_a_stalled_response_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (headers_sent, headers_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, _) = listener.accept().await.unwrap();
+        // Read the request head first, as a real server would, before
+        // answering with headers plus a deliberately incomplete body.
+        let mut buf = [0u8; 4096];
+        let _ = conn.read(&mut buf).await;
+        conn.write_all(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 100\r\n\r\npartial")
+            .await
+            .unwrap();
+        let _ = headers_sent.send(());
+        // Headers and a partial body are out; the rest never arrives.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let transport =
+        ReqwestTransport::with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let ctrl = RequestControl::default();
+    let cancel = ctrl.cancel.clone();
+    let req = HttpRequest::get(url::Url::parse(&format!("http://{addr}/")).unwrap());
+    let mut res = transport
+        .send_stream(req, &ctrl)
+        .await
+        .expect("send_stream failed");
+    tokio::time::timeout(Duration::from_secs(5), headers_rx)
+        .await
+        .expect("response headers never arrived")
+        .unwrap();
+
+    // The first body chunk may arrive; then the stream stalls open.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| res.body.as_mut().poll_next(cx)),
+    )
+    .await;
+    cancel.cancel();
+    let item = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| res.body.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("cancelled body drain did not settle")
+    .expect("body stream ended without an item");
+    match item {
+        Err(a4mp::Error::Transport(TransportError::Cancelled)) => {}
+        other => panic!("expected transport cancellation, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn connect_error_does_not_echo_a_url_query_credential() {
     // Reserve a free port, then drop the listener so the connect is
     // refused deterministically without a real network dependency.

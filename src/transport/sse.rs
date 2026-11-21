@@ -97,11 +97,15 @@ impl SseDecoder {
         }
         self.scan = resume;
         // The cap binds payload bytes, not an incomplete separator
-        // lookahead: `scan` is the earliest position that could still
-        // lead a terminator, so a frame exactly at the cap whose `\n\n`
-        // (or `\n\r\n`) splits across feeds is accepted the same as one
-        // whose separator arrived in this chunk.
-        if self.scan > MAX_FRAME {
+        // lookahead. `scan` is the earliest position that could still
+        // lead a terminator (`\n`, `\n\r`, or `\r\n` completing a CRLF
+        // pair), and a `\r` immediately before it is stripped from the
+        // payload on completion — so the provable payload ends one byte
+        // earlier still. A frame exactly at the cap whose `\n\n`,
+        // `\n\r\n` or `\r\n\r\n` splits across feeds is accepted the
+        // same as one whose separator arrived in this chunk.
+        let residual = self.scan - usize::from(self.scan > 0 && self.buf[self.scan - 1] == b'\r');
+        if residual > MAX_FRAME {
             self.pending = out;
             return Err(Error::UpstreamProtocol(format!(
                 "SSE frame exceeds {} MiB cap",

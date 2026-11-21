@@ -3,9 +3,13 @@
 //! inject `Transport` directly; this is the batteries-included default
 //! so the SDK is usable without extra wiring.
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
 use futures_util::{StreamExt, future::Either};
 
-use crate::api::RequestControl;
+use crate::api::{DynStream, RequestControl};
 use crate::transport::{HttpRequest, HttpResponse, StreamingResponse, Transport, TransportError};
 
 /// `reqwest`-backed `Transport`. Clones share the connection pool.
@@ -58,6 +62,32 @@ impl Default for ReqwestTransport {
     }
 }
 
+/// A response body that still answers caller cancellation. Headers
+/// arriving does not end the cancellation watch: a peer that stops
+/// sending mid-body (e.g. a rejected response drained for its error
+/// payload) would otherwise hold the drain open forever, so each poll
+/// races the byte stream against `RequestControl::cancel`.
+struct CancellableBody {
+    inner: DynStream<'static, bytes::Bytes>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Stream for CancellableBody {
+    type Item = Result<bytes::Bytes, crate::api::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let token = self.cancel.clone();
+        let cancelled = token.cancelled();
+        futures_util::pin_mut!(cancelled);
+        if cancelled.poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(crate::api::Error::Transport(
+                TransportError::Cancelled,
+            ))));
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
 fn map_reqwest(e: reqwest::Error) -> TransportError {
     // Caller URLs can carry a credential in their query. `without_url`
     // drops the URL (and its Display rendering) before the error becomes
@@ -81,7 +111,19 @@ impl Transport for ReqwestTransport {
         let res = self.send_inner(&req, ctrl).await?;
         let status = res.status();
         let headers = res.headers().clone();
-        let body = res.bytes().await.map_err(map_reqwest)?;
+        // The body read races cancellation too: once headers arrive the
+        // peer can still stall mid-body.
+        let body = {
+            let read = res.bytes();
+            let token = ctrl.cancel.clone();
+            let cancelled = token.cancelled();
+            futures_util::pin_mut!(read, cancelled);
+            match futures_util::future::select(read, cancelled).await {
+                Either::Left((Ok(b), _)) => b,
+                Either::Left((Err(e), _)) => return Err(map_reqwest(e)),
+                Either::Right(((), _)) => return Err(TransportError::Cancelled),
+            }
+        };
         Ok(HttpResponse {
             status,
             headers,
@@ -103,7 +145,10 @@ impl Transport for ReqwestTransport {
         Ok(StreamingResponse {
             status,
             headers,
-            body: Box::pin(body),
+            body: Box::pin(CancellableBody {
+                inner: Box::pin(body),
+                cancel: ctrl.cancel.clone(),
+            }),
         })
     }
 }

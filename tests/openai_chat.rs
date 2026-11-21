@@ -455,6 +455,26 @@ fn sse_decoder_cap_is_consistent_across_split_separators() {
     let ev = dec.feed(b"\n").unwrap();
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].data.len(), max - 6);
+
+    // `\r\n\r\n` split after the leading `\r`: the trailing CR is
+    // ambiguous separator lookahead, not over-cap payload.
+    let mut dec = SseDecoder::new();
+    let mut first = frame.clone();
+    first.push(b'\r');
+    assert!(dec.feed(&first).unwrap().is_empty());
+    let ev = dec.feed(b"\n\r\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data.len(), max - 6);
+
+    // Every split point of `\r\n\r\n`.
+    let mut dec = SseDecoder::new();
+    assert!(dec.feed(&frame).unwrap().is_empty());
+    assert!(dec.feed(b"\r").unwrap().is_empty());
+    assert!(dec.feed(b"\n").unwrap().is_empty());
+    assert!(dec.feed(b"\r").unwrap().is_empty());
+    let ev = dec.feed(b"\n").unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].data.len(), max - 6);
 }
 
 #[test]

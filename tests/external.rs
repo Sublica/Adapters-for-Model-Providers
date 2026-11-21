@@ -371,6 +371,64 @@ async fn eof_with_open_text_reports_complete_tool_call_state() {
 }
 
 #[tokio::test]
+async fn terminal_event_closes_open_parts_before_finished() {
+    // A `done` frame while a tool call is still open must close the
+    // part first: a `PartFinished` landing after `Finished` is invisible
+    // to consumers that stop at the terminal event.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"tool_call\",\"id\":\"call-9\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}\n",
+            "{\"type\":\"done\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    let events = collect(
+        a.chat_stream(ChatRequest::default(), &RequestControl::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let part_finished = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::PartFinished { .. }));
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::Finished { .. }));
+    assert!(part_finished.is_some() && finished.is_some(), "{events:?}");
+    assert!(
+        part_finished < finished,
+        "PartFinished must precede Finished: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_fails_when_client_exits_mid_tool_call() {
+    // Buffered chat shares the stream's truncation contract: a client
+    // that exits with an open tool call and no protocol terminal does
+    // not yield a successful `Output` with the partial arguments.
+    let (proc, _h) = ScriptProcess::new(
+        vec![
+            "{\"type\":\"tool_call\",\"id\":\"call-7\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}\n",
+        ],
+        0,
+    );
+    let (a, _fx) = jsonl_adapter(proc);
+    match a
+        .chat(ChatRequest::default(), &RequestControl::default())
+        .await
+    {
+        Err(Error::UpstreamProtocol(m)) => {
+            assert!(m.contains("interrupted"), "{m}");
+            assert!(m.contains("incomplete"), "{m}");
+        }
+        other => panic!("expected an interruption error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn jsonl_line_split_mid_line_is_reassembled() {
     // One JSON line split inside a string token across two chunks.
     let (proc, _h) = ScriptProcess::new(
@@ -461,7 +519,7 @@ async fn acp_notification_envelope_decodes_updates() {
 #[tokio::test]
 async fn non_json_diagnostics_are_tolerated_and_captured() {
     let (proc, _h) = ScriptProcess::new(
-        vec!["progress: warming up\n{\"type\":\"delta\",\"text\":\"ok\"}\n"],
+        vec!["progress: warming up\n{\"type\":\"delta\",\"text\":\"ok\"}\n{\"type\":\"done\"}\n"],
         0,
     );
     let (a, _fx) = jsonl_adapter(proc);

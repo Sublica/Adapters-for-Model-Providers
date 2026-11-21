@@ -1032,11 +1032,17 @@ impl Stream for ConverseEventStream {
                 }
                 Poll::Ready(None) => {
                     self.finished = true;
-                    if let Err(e) = self.frames.finish() {
-                        self.terminal = Some(e);
+                    match self.frames.finish() {
+                        // A truncated tail (e.g. a partial `metadata`
+                        // frame after `messageStop`) is an error, not a
+                        // clean end: the held stop stays held and the
+                        // error ends the stream.
+                        Err(e) => self.terminal = Some(e),
+                        Ok(()) => {
+                            let events = self.events.finish();
+                            self.pending.extend(events);
+                        }
                     }
-                    let events = self.events.finish();
-                    self.pending.extend(events);
                 }
                 Poll::Pending => return Poll::Pending,
             }

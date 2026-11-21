@@ -655,6 +655,42 @@ async fn chat_stream_unknown_event_is_native_and_truncation_errors() {
 }
 
 #[tokio::test]
+async fn chat_stream_truncated_metadata_after_message_stop_errors() {
+    // `messageStop` holds its stop reason for the `metadata` frame; a
+    // truncated tail is a framing error, not a clean end, so no
+    // `Finished` may reach the caller first.
+    let mut bytes = event("messageStop", json!({"stopReason": "end_turn"}));
+    let mut partial = event(
+        "metadata",
+        json!({"usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18}}),
+    );
+    partial.truncate(partial.len() / 2);
+    bytes.extend(partial);
+    let s = leak_ascii(bytes);
+    let t = MockTransport::new();
+    t.push(Response::Sse(vec![s]));
+    let mut stream = adapter(t)
+        .chat_stream(ChatRequest::default(), &RequestControl::default())
+        .await
+        .unwrap();
+
+    let mut saw_finished = false;
+    let mut err = None;
+    while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match item {
+            Ok(StreamEvent::Finished { .. }) => saw_finished = true,
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(!saw_finished, "truncated metadata must not end Finished");
+    assert!(matches!(err, Some(Error::UpstreamProtocol(_))), "{err:?}");
+}
+
+#[tokio::test]
 async fn chat_stream_rejects_oversized_frame_before_buffering() {
     // A prelude declaring a 16 MiB frame is cut off on its declared
     // length alone — before the decoder waits for or buffers the body.

@@ -120,6 +120,24 @@ fn openai_429_quota_code_beats_a_generic_error_type() {
 }
 
 #[test]
+fn openai_429_quota_code_beats_a_rate_limit_type() {
+    // `type` carries the generic transient class; the sibling `code`
+    // names the definitive refusal and must win.
+    let error = openai_chat::http_error_with_headers(
+        429,
+        &headers(&[]),
+        &body(json!({
+            "error": {
+                "message": "You exceeded your current quota",
+                "type": "rate_limit_error",
+                "code": "PaymentRequired"
+            }
+        })),
+    );
+    assert_refusal(&error, FailureClass::QuotaExhausted, None);
+}
+
+#[test]
 fn openai_429_reset_headers_are_a_retry_after_fallback() {
     let error = openai_chat::http_error_with_headers(
         429,

@@ -674,18 +674,29 @@ pub(crate) fn classify_provider_failure(
     }
     text.push_str(message);
 
-    let mut failure_class = code
-        .and_then(classify_code)
-        .or_else(|| {
-            raw.and_then(|v| {
-                let err = v.get("error").unwrap_or(v);
-                ["code", "type"]
-                    .iter()
-                    .filter_map(|k| err.get(*k).and_then(Value::as_str))
-                    .find(|c| Some(*c) != code)
-            })
-            .and_then(classify_code)
-        })
+    // Classify every structured field the body carries: the display
+    // selection keeps only one of `code`/`type`, and a generic transient
+    // class (`RateLimited`) must not mask a definitive refusal like
+    // `insufficient_quota` or `PaymentRequired` on the sibling field.
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(code) = code {
+        candidates.push(code);
+    }
+    if let Some(err) = raw.map(|v| v.get("error").unwrap_or(v)) {
+        for key in ["code", "type"] {
+            if let Some(extra) = err.get(key).and_then(Value::as_str) {
+                if !candidates.contains(&extra) {
+                    candidates.push(extra);
+                }
+            }
+        }
+    }
+    let classes: Vec<FailureClass> = candidates.iter().filter_map(|c| classify_code(c)).collect();
+    let mut failure_class = classes
+        .iter()
+        .copied()
+        .find(|c| *c != FailureClass::RateLimited)
+        .or_else(|| classes.first().copied())
         .or_else(|| status.and_then(classify_status))
         .or_else(|| classify_refusal(&text).map(|(class, _)| class));
 
