@@ -1,58 +1,23 @@
 # A4MP — Adapters For Model Providers
 
-One Rust foundation for talking to model providers — all of them, through
-every access mode they actually offer, without re-deriving each provider's
-wire quirks inside every application that wants to use them.
+Type-safe Rust SDK and wire dialect codecs for connecting to model providers through their native access modes.
 
-Provider compatibility is a one-time cost that keeps being paid again and
-again: each application reverse-engineers endpoints, auth flows, stream
-framing, tool-call shapes and error semantics on its own. A4MP collects
-that work into a single, independently versioned library. Applications
-depend on a released version; routine application changes stop being a
-risk to provider integrations.
+Each application normally pays the cost of reverse-engineering endpoints, auth flows, stream framing, tool-call shapes, and refusal semantics on its own. A4MP packages those protocol adapters into one independently versioned library with ~240 catalog profiles and pluggable host ports (`Transport`, `CredentialResolver`, `EffectHost`).
 
 ```toml
 [dependencies]
 a4mp = { version = "0.4", features = ["reqwest-transport"] }
 ```
 
-## What it is
+## Key Capabilities
 
-- **A native Rust SDK.** Canonical request/output types and a first-class
-  `Adapter` trait per operation family — chat, streaming chat, model
-  discovery, embeddings, rerank, classification, moderation, images,
-  audio, video, asynchronous jobs and realtime sessions.
-- **An explicit-unsupported policy.** When a provider has no surface for
-  an operation, the adapter returns `Error::Unsupported`. Nothing is
-  silently emulated through chat, and representable-but-lossy mappings
-  are surfaced through `ConversionReport` rather than swallowed.
-- **Every access mode.** API keys, bearer tokens, OAuth (PKCE
-  authorization-code and device flows), cloud identity (AWS SigV4 today),
-  and external client/plugin-backed subscriptions that run through
-  host-spawned processes — all behind the same canonical API.
-- **A provider catalog.** ~240 declarative profiles with official
-  endpoints, aliases, auth modes and provenance — including regional
-  variants and per-resource templated endpoints (Azure resource names,
-  Cloudflare account IDs, OCI regions). Provider identity is open-ended;
-  any `Protocol`-registered family and any `bind_target` endpoint works.
-- **Optional inbound wire conversion.** Gateway consumers can accept
-  client requests already shaped like OpenAI Chat Completions, OpenAI
-  Responses or Anthropic Messages, run them through *any* backend
-  adapter, and answer in the dialect the client spoke — via
-  `WireBridge`.
+- **Canonical Rust SDK.** Unified request/output types and a first-class `Adapter` trait across chat, streaming chat, model discovery, embeddings, rerank, classification, moderation, images, audio, video, async jobs, and realtime sessions.
+- **Explicit operation support.** Unsupported operations return `Error::Unsupported`, and `ConversionReport` records lossy mappings.
+- **Native access modes.** API keys, bearer tokens, OAuth (PKCE authorization-code and device flows), AWS SigV4 cloud identity, and host-spawned external client subscriptions behind one API.
+- **Provider catalog.** Declarative endpoints, aliases, regional variants, and templated per-resource URLs (Azure, Cloudflare, OCI). Hosts can register protocol adapters or bind explicit endpoints with `bind_target`.
+- **Optional inbound wire conversion (`WireBridge`).** Accept OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages requests, route them through any backend adapter, and encode replies back into the caller's dialect.
 
-## What it is not
-
-- Not a gateway server. It listens on no port, manages no local service,
-  and picks no provider for you.
-- Not a credential vault. `CredentialResolver` is a host port; the
-  library never stores, logs, or silently reads another application's
-  login state.
-- Not a port of any existing project. The implementation is written
-  against provider documentation and protocol behavior; reference
-  projects informed the coverage map only.
-
-## Architecture
+## Architecture & Host Ports
 
 ```text
 your application ── canonical API ──> Adapter (per provider protocol)
@@ -67,9 +32,7 @@ your application ── canonical API ──> Adapter (per provider protocol)
                             EffectHost (resources, processes, OAuth, timers)
 ```
 
-Everything side-effecting is a host port. The default `reqwest-transport`
-feature provides HTTP; `realtime-ws` adds a tokio-tungstenite duplex
-channel. Swap in your own to control pooling, proxies, or runtimes.
+A4MP runs in-process. Your application owns routing policy, listener sockets, and credential storage. `CredentialResolver` supplies credentials, and `Transport` sends upstream requests. The default `reqwest-transport` feature provides HTTP. The `realtime-ws` feature enables a `tokio-tungstenite` duplex channel. See [docs/integration-modes.md](docs/integration-modes.md) for codec layering details.
 
 ## Quickstart
 
@@ -267,18 +230,11 @@ complete one; an in-band rate-limit error stays an `Error::Provider` with
 `retry_metadata()`. The host still decides whether to stay, retry or fail
 over.
 
-## Coverage status
+## Coverage & Verification
 
-Provider profiles are declarative data with documented endpoints; binding
-one asserts a supported access surface, not live availability. Operation
-coverage varies by provider surface — every adapter documents what it
-implements and returns `Error::Unsupported` for the rest. Per-provider
-details live in `src/catalog/profiles/`; per-adapter decisions are in the
-module docs of each provider file.
+Provider profiles declare documented access surfaces; operation coverage varies by provider and returns `Error::Unsupported` where a surface does not exist. Per-provider details live in `src/catalog/profiles/`.
 
-The test suite verifies codecs, framing, signing and adapter behavior
-against deterministic fixtures — it does not spend money calling live
-services. Live verification is a separate, explicitly authorized step.
+The workspace test suite verifies codecs, framing, signing, and adapter behavior against deterministic offline fixtures.
 
 ## License
 

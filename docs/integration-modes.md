@@ -1,9 +1,6 @@
 # Integration modes
 
-One way to consume this crate: **SDK — embed it**. `a4mp` is a codec and
-transport library — canonical request/response types, per-provider wire
-decoders/encoders, transports and credential resolution. It has no daemon
-surface, so there is no sidecar mode.
+`a4mp` is a Rust codec and transport library that you embed via Cargo. It provides canonical request and response types, provider wire codecs, transports, and credential-resolution ports.
 
 ## SDK — embed the crate
 
