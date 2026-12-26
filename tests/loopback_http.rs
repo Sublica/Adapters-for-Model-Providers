@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -205,18 +206,16 @@ async fn spawn_loopback(response: ScriptResponse) -> LoopbackServer {
 }
 
 fn awkward_sse_chunks(body: &str) -> Vec<Vec<u8>> {
-    let len = body.len();
-    let mut points = vec![len / 7, len * 2 / 5, len * 5 / 8, len * 6 / 7];
-    points.sort_unstable();
-    points.dedup();
+    let widths = [1_usize, 7, 2, 19, 3, 31, 5, 13];
+    let bytes = body.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
-    for point in points.into_iter().chain([len]) {
-        assert!(body.is_char_boundary(point));
-        if point > at {
-            out.push(body.as_bytes()[at..point].to_vec());
-            at = point;
-        }
+    let mut width_index = 0;
+    while at < bytes.len() {
+        let width = widths[width_index % widths.len()].min(bytes.len() - at);
+        out.push(bytes[at..at + width].to_vec());
+        at += width;
+        width_index += 1;
     }
     out
 }
@@ -260,6 +259,333 @@ fn anthropic_adapter(addr: std::net::SocketAddr, token: &str) -> AnthropicAdapte
         Arc::new(StaticCredential(Credential::ApiKey(Secret::new(token)))),
     )
     .unwrap()
+}
+
+fn gemini_adapter(addr: std::net::SocketAddr, token: &str) -> GeminiAdapter {
+    let target = ServiceTarget::new(
+        "loopback-gemini",
+        Protocol::GeminiGenerateContent,
+        url::Url::parse(&format!("http://{addr}")).unwrap(),
+    );
+    GeminiAdapter::new(
+        target,
+        AuthKind::ApiKey,
+        Arc::new(transport()),
+        Arc::new(StaticCredential(Credential::ApiKey(Secret::new(token)))),
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum LoopbackProvider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl LoopbackProvider {
+    const ALL: [Self; 3] = [Self::OpenAi, Self::Anthropic, Self::Gemini];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai-chat",
+            Self::Anthropic => "anthropic-messages",
+            Self::Gemini => "gemini-generate",
+        }
+    }
+
+    fn adapter(self, addr: std::net::SocketAddr) -> Arc<dyn Adapter> {
+        match self {
+            Self::OpenAi => Arc::new(openai_adapter(
+                addr,
+                common::run_token("loopback-matrix-openai-key"),
+            )),
+            Self::Anthropic => Arc::new(anthropic_adapter(
+                addr,
+                common::run_token("loopback-matrix-anthropic-key"),
+            )),
+            Self::Gemini => Arc::new(gemini_adapter(
+                addr,
+                common::run_token("loopback-matrix-gemini-key"),
+            )),
+        }
+    }
+
+    fn stream_body(self) -> &'static str {
+        match self {
+            Self::OpenAi => concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            Self::Anthropic => concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_loopback_matrix\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"blackbox-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ),
+            Self::Gemini => concat!(
+                "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n"
+            ),
+        }
+    }
+
+    fn expected_target(self) -> &'static str {
+        match self {
+            Self::OpenAi => "/v1/chat/completions",
+            Self::Anthropic => "/v1/messages",
+            Self::Gemini => "/v1beta/models/blackbox-model:streamGenerateContent?alt=sse",
+        }
+    }
+}
+
+fn matrix_chat_request() -> ChatRequest {
+    ChatRequest {
+        model: "blackbox-model".into(),
+        messages: vec![Message::text(Role::User, "hello")],
+        ..Default::default()
+    }
+}
+
+fn streamed_text(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn fragmented_sse_streams_survive_real_loopback_http_for_all_chat_providers() {
+    for provider in LoopbackProvider::ALL {
+        let server = spawn_loopback(ScriptResponse::sse(awkward_sse_chunks(
+            provider.stream_body(),
+        )))
+        .await;
+        let adapter = provider.adapter(server.addr);
+
+        let stream = tokio::time::timeout(
+            TIMEOUT,
+            adapter.chat_stream(matrix_chat_request(), &RequestControl::default()),
+        )
+        .await
+        .expect("opening the loopback stream timed out")
+        .unwrap_or_else(|err| panic!("{} did not open its stream: {err}", provider.name()));
+        let events = tokio::time::timeout(TIMEOUT, collect(stream))
+            .await
+            .expect("collecting the loopback stream timed out")
+            .unwrap_or_else(|err| panic!("{} stream failed: {err}", provider.name()));
+
+        assert_eq!(
+            streamed_text(&events),
+            "Hello",
+            "{} lost or reordered fragmented SSE deltas",
+            provider.name()
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::Usage(usage) if usage.output_tokens == Some(2))
+            ),
+            "{} did not surface terminal usage: {events:?}",
+            provider.name()
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, StreamEvent::Finished { .. }))
+                .count(),
+            1,
+            "{} emitted zero or duplicate terminal events: {events:?}",
+            provider.name()
+        );
+        let mut content_events = events
+            .iter()
+            .filter(|event| !matches!(event, StreamEvent::Usage(_)));
+        assert!(
+            matches!(
+                content_events.next_back(),
+                Some(StreamEvent::Finished {
+                    stop: Some(StopReason::Complete)
+                })
+            ),
+            "{} content stream did not terminate cleanly: {events:?}",
+            provider.name()
+        );
+
+        let captured = server.finish().await;
+        assert_eq!(captured.method, "POST", "{}", provider.name());
+        assert_eq!(
+            captured.path,
+            provider.expected_target(),
+            "{}",
+            provider.name()
+        );
+        let sent = captured.json();
+        match provider {
+            LoopbackProvider::OpenAi | LoopbackProvider::Anthropic => {
+                assert_eq!(sent["model"], "blackbox-model", "{}", provider.name());
+                assert_eq!(sent["stream"], true, "{}", provider.name());
+            }
+            LoopbackProvider::Gemini => {
+                assert!(sent["contents"].is_array(), "{}", provider.name());
+            }
+        }
+    }
+}
+
+struct LoopbackErrorCase {
+    provider: LoopbackProvider,
+    status: u16,
+    body: Value,
+    code: &'static str,
+    message: &'static str,
+    retry: RetrySafety,
+}
+
+#[tokio::test]
+async fn upstream_error_status_and_body_survive_real_loopback_http() {
+    let cases = vec![
+        LoopbackErrorCase {
+            provider: LoopbackProvider::OpenAi,
+            status: 429,
+            body: json!({"error":{"message":"quota denied","type":"rate_limited","code":"rate_limited"}}),
+            code: "rate_limited",
+            message: "quota denied",
+            retry: RetrySafety::Safe,
+        },
+        LoopbackErrorCase {
+            provider: LoopbackProvider::Anthropic,
+            status: 529,
+            body: json!({"type":"error","error":{"type":"overloaded_error","message":"upstream overloaded"}}),
+            code: "overloaded_error",
+            message: "upstream overloaded",
+            retry: RetrySafety::Unsafe,
+        },
+        LoopbackErrorCase {
+            provider: LoopbackProvider::Gemini,
+            status: 503,
+            body: json!({"error":{"code":503,"message":"backend unavailable","status":"UNAVAILABLE"}}),
+            code: "UNAVAILABLE",
+            message: "backend unavailable",
+            retry: RetrySafety::Unsafe,
+        },
+    ];
+
+    for case in cases {
+        let server = spawn_loopback(ScriptResponse::json(
+            case.status,
+            "upstream-error",
+            Vec::new(),
+            case.body.clone(),
+        ))
+        .await;
+        let adapter = case.provider.adapter(server.addr);
+
+        let err = match tokio::time::timeout(
+            TIMEOUT,
+            adapter.chat_stream(matrix_chat_request(), &RequestControl::default()),
+        )
+        .await
+        {
+            Err(_) => panic!("{} loopback request timed out", case.provider.name()),
+            Ok(Ok(_)) => panic!(
+                "{} turned a non-2xx upstream response into a stream",
+                case.provider.name()
+            ),
+            Ok(Err(err)) => err,
+        };
+        match err {
+            Error::Provider {
+                status,
+                code,
+                message,
+                retry,
+                raw,
+                ..
+            } => {
+                assert_eq!(status, Some(case.status), "{}", case.provider.name());
+                assert_eq!(code.as_deref(), Some(case.code), "{}", case.provider.name());
+                assert_eq!(message, case.message, "{}", case.provider.name());
+                assert_eq!(retry, case.retry, "{}", case.provider.name());
+                assert_eq!(raw.as_ref(), Some(&case.body), "{}", case.provider.name());
+            }
+            other => panic!(
+                "{} collapsed an upstream rejection into a non-provider error: {other:?}",
+                case.provider.name()
+            ),
+        }
+
+        let captured = server.finish().await;
+        assert_eq!(captured.method, "POST", "{}", case.provider.name());
+    }
+}
+
+#[tokio::test]
+async fn unsupported_capabilities_fail_before_any_loopback_network_dispatch() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let openai = LoopbackProvider::OpenAi.adapter(addr);
+    let anthropic = LoopbackProvider::Anthropic.adapter(addr);
+    let gemini = LoopbackProvider::Gemini.adapter(addr);
+    let ctrl = RequestControl::default();
+
+    let err = openai
+        .rerank(
+            RerankRequest {
+                model: "blackbox-model".into(),
+                query: "q".into(),
+                documents: vec!["d".into()],
+                top_n: None,
+                extensions: Default::default(),
+            },
+            &ctrl,
+        )
+        .await
+        .expect_err("OpenAI-compatible rerank is not an implemented capability");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert_eq!(err.retry_safety(), RetrySafety::Safe);
+
+    let err = anthropic
+        .embed(EmbedRequest::default(), &ctrl)
+        .await
+        .expect_err("Anthropic embeddings are not an implemented capability");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert_eq!(err.retry_safety(), RetrySafety::Safe);
+
+    let err = gemini
+        .classify(
+            ClassifyRequest {
+                model: "blackbox-model".into(),
+                inputs: vec!["x".into()],
+                labels: vec!["yes".into(), "no".into()],
+                extensions: Default::default(),
+            },
+            &ctrl,
+        )
+        .await
+        .expect_err("Gemini classification is not an implemented capability");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert_eq!(err.retry_safety(), RetrySafety::Safe);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]

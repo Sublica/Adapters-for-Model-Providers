@@ -106,11 +106,12 @@ All notable changes to `a4mp` are recorded here. Versions follow
 
 ### Tests
 
-- `tests/loopback_http.rs` exercises the OpenAI and Anthropic provider
-  adapters through real loopback HTTP sockets rather than the in-memory
-  transport. The suite covers byte-chunked SSE streams, chunked tool-call
-  arguments, stop-sequence termination, upstream 429/401 rejection
-  metadata and credential redaction without external network access.
+- `tests/loopback_http.rs` exercises the OpenAI, Anthropic and Gemini
+  provider adapters through real loopback HTTP sockets rather than the
+  in-memory transport. The suite covers byte-chunked SSE streams, chunked
+  tool-call arguments, stop-sequence termination, upstream 429/401/529/503
+  rejection metadata, credential redaction and pre-dispatch unsupported
+  capability failures without external network access.
 
 ## [0.4.0] - 2026-11-07
 
