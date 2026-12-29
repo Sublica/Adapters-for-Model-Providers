@@ -272,9 +272,6 @@ impl JsonLinesProtocol {
         }
         let kind = first_str(ev, &["type", "sessionUpdate", "event", "kind"])
             .map(|s| s.to_ascii_lowercase());
-        let index = first_u64(ev, &["index", "partIndex", "part", "part_index"])
-            .map(|i| i as u32)
-            .unwrap_or(0);
         let kind_str = kind.as_deref().unwrap_or("");
         // Error events, in either envelope.
         if kind_str.contains("error")
@@ -299,6 +296,22 @@ impl JsonLinesProtocol {
                 }),
             }
             return Ok(());
+        }
+        // Only an absent numeric index defaults to the first part. Some
+        // clients use "part" for nested content rather than an ordinal.
+        let mut index = 0;
+        for key in ["index", "partIndex", "part", "part_index"] {
+            let Some(value) = ev.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            if key == "part" && !value.is_number() {
+                continue;
+            }
+            index = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| Error::UpstreamProtocol("invalid part index".into()))?;
+            break;
         }
         // Tool-call events.
         if kind_str.contains("tool") {
@@ -643,10 +656,7 @@ fn first_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn first_u64(v: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|k| {
-        v.get(*k)
-            .and_then(|x| x.as_u64().or_else(|| x.as_i64().map(|i| i as u64)))
-    })
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_u64))
 }
 
 fn is_terminal(kind: &str) -> bool {

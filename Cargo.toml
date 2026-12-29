@@ -36,3 +36,12 @@ url = "2"
 [dev-dependencies]
 futures-util = "0.3"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
+[lints.rust]
+unused_must_use = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

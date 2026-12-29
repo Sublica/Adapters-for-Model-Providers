@@ -495,8 +495,8 @@ fn decode_sampling(obj: &Map<String, Value>, req: &mut ChatRequest, report: &mut
         }
     }
     if let Some(v) = obj.get("max_output_tokens") {
-        match v.as_u64() {
-            Some(m) => req.sampling.max_output_tokens = Some(m as u32),
+        match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(m) => req.sampling.max_output_tokens = Some(m),
             None if !v.is_null() => {
                 preserve_extension(&mut req.extensions, report, "max_output_tokens", v.clone())
             }

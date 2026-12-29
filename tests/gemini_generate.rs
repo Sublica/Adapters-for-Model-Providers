@@ -610,3 +610,19 @@ async fn wrong_protocol_target_is_rejected() {
     let res = GeminiAdapter::new(target, AuthKind::None, Arc::new(t), Arc::new(NoCredentials));
     assert!(matches!(res, Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn oversized_embedded_status_does_not_wrap_to_rate_limit() {
+    let body = json!({"error":{"code":65536+429}});
+    assert!(matches!(
+        gg::provider_error(None, &body),
+        Error::Provider { status: None, .. }
+    ));
+    assert!(matches!(
+        gg::provider_error(Some(400), &body),
+        Error::Provider {
+            status: Some(400),
+            ..
+        }
+    ));
+}

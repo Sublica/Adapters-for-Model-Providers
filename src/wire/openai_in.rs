@@ -426,8 +426,8 @@ fn decode_sampling(obj: &Map<String, Value>, req: &mut ChatRequest, report: &mut
         .get("max_completion_tokens")
         .and_then(Value::as_u64)
         .or_else(|| obj.get("max_tokens").and_then(Value::as_u64));
-    match limit {
-        Some(m) => req.sampling.max_output_tokens = Some(m as u32),
+    match limit.and_then(|n| u32::try_from(n).ok()) {
+        Some(m) => req.sampling.max_output_tokens = Some(m),
         None => {
             for key in ["max_completion_tokens", "max_tokens"] {
                 if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {

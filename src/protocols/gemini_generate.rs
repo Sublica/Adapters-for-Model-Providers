@@ -459,7 +459,7 @@ fn blocked_prompt(reason: &str, body: &Value) -> Error {
 /// through [`upstream_error`], which forces retries unsafe.
 pub fn provider_error(status: Option<u16>, body: &Value) -> Error {
     let err = body.get("error").filter(|e| !e.is_null()).unwrap_or(body);
-    let status = status.or_else(|| err["code"].as_u64().map(|c| c as u16));
+    let status = status.or_else(|| err["code"].as_u64().and_then(|c| u16::try_from(c).ok()));
     Error::Provider {
         status,
         code: err["status"]

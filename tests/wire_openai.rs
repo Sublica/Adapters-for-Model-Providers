@@ -517,3 +517,28 @@ fn round_trip_request_is_identity_on_representable_inputs() {
     assert_eq!(out["max_completion_tokens"], 64);
     assert_eq!(out["stop"], json!(["END"]));
 }
+
+#[test]
+fn token_limits_roundtrip_without_narrowing() {
+    for (dialect, key) in [
+        (WireDialect::OpenAiChatCompletions, "max_tokens"),
+        (WireDialect::OpenAiChatCompletions, "max_completion_tokens"),
+        (WireDialect::AnthropicMessages, "max_tokens"),
+        (WireDialect::OpenAiResponses, "max_output_tokens"),
+    ] {
+        for limit in [u64::from(u32::MAX), u64::from(u32::MAX) + 1] {
+            let mut body = json!({"model":"test","messages":[{"role":"user","content":"hello"}],"input":"hello"});
+            body[key] = json!(limit);
+            let (request, report) =
+                decode_chat_request(dialect, &serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(
+                request.sampling.max_output_tokens,
+                u32::try_from(limit).ok()
+            );
+            if limit > u64::from(u32::MAX) {
+                assert_eq!(request.extensions.get(key), Some(&json!(limit)));
+                assert!(loss_paths(&report).contains(&format!("request.{key}")));
+            }
+        }
+    }
+}

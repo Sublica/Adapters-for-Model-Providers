@@ -853,3 +853,30 @@ async fn whole_framing_delivers_one_frame_at_eof() {
     assert!(h.stdin.lock().unwrap().is_empty());
     assert!(matches!(out.stop, Some(StopReason::Complete)));
 }
+
+#[test]
+fn invalid_numbers_do_not_alias_real_counts_or_parts() {
+    let protocol = jsonl_protocol();
+    let mut events = Vec::new();
+    protocol
+        .decode(
+            br#"{"type":"usage","inputTokens":-1,"outputTokens":0}"#,
+            &mut events,
+        )
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(e,StreamEvent::Usage(u) if u.input_tokens.is_none() && u.output_tokens==Some(0))));
+    for index in [
+        serde_json::json!(-1),
+        serde_json::json!(4294967296u64),
+        serde_json::json!("bad"),
+    ] {
+        let line = serde_json::json!({"type":"text","delta":"x","index":index});
+        let mut out = vec![];
+        assert!(
+            protocol
+                .decode(&serde_json::to_vec(&line).unwrap(), &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+    }
+}

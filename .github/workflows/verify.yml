@@ -20,12 +20,14 @@ jobs:
       - name: Rust toolchain
         run: rustup component add rustfmt clippy
       # No scripts/verify.sh exists in this repository: the gate is the
-      # three cargo checks inline.
+      # cargo checks inline, including the transport-free consumer build.
       - name: Verify
         run: |
           cargo fmt --check
           cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --locked --lib --all-features -- -D warnings -D clippy::panic -D clippy::panic_in_result_fn
           cargo test --all-features
+          cargo check --locked --no-default-features
       - name: Package the tagged crate
         if: startsWith(github.ref, 'refs/tags/')
         env:
